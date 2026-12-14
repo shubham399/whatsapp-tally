@@ -109,13 +109,26 @@ client.on('ready', () => {
 
 client.on('auth_failure', (message) => log(`auth failure: ${message}`));
 
+// At boot the service often starts before the network is up, so the first
+// load of WhatsApp Web fails. Keep retrying instead of exiting.
+const RETRY_MS = 30000;
+function startWhatsApp() {
+  state = 'starting';
+  client.initialize().catch(async (err) => {
+    log(`initialize failed: ${err.message} - retrying in ${RETRY_MS / 1000} s`);
+    try {
+      await client.destroy();
+    } catch {}
+    setTimeout(startWhatsApp, RETRY_MS);
+  });
+}
+
 client.on('disconnected', async (reason) => {
   log(`disconnected: ${reason} - restarting the WhatsApp session`);
-  state = 'starting';
   try {
     await client.destroy();
   } catch {}
-  client.initialize().catch((err) => log(`initialize failed: ${err.message}`));
+  startWhatsApp();
 });
 
 async function waitForServerAck(id) {
@@ -210,11 +223,31 @@ if (require.main === module) {
   }
   log(`using Chrome at ${chromePath}`);
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  app.listen(PORT, '127.0.0.1', () => log(`listening on http://127.0.0.1:${PORT}/`));
-  client.initialize().catch((err) => {
-    log(`initialize failed: ${err.message}`);
-    process.exit(1);
+  // Express 5 hands a listen error (port taken) to this callback.
+  app.listen(PORT, '127.0.0.1', (err) => {
+    if (err) {
+      log(`cannot listen on 127.0.0.1:${PORT}: ${err.message}`);
+      process.exit(1);
+    }
+    log(`listening on http://127.0.0.1:${PORT}/`);
   });
+
+  // Windows service stop and shutdown send Ctrl+C (WinSW). Close Chrome
+  // properly so the WhatsApp login it keeps on disk is saved, not cut off.
+  let stopping = false;
+  const shutdown = async (signal) => {
+    if (stopping) return;
+    stopping = true;
+    log(`${signal} - closing WhatsApp`);
+    try {
+      await client.destroy();
+    } catch {}
+    process.exit(0);
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+  startWhatsApp();
 }
 
 module.exports = { parseSendRequest, isLocalHost, qrSvg };

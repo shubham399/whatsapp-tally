@@ -168,6 +168,7 @@ $xml = @"
   <startmode>Automatic</startmode>
   <env name="WA_DATA_DIR" value="$(& $esc $dataDir)"/>
   <env name="WA_CHROME_PATH" value="$(& $esc $chrome)"/>
+  <stoptimeout>30 sec</stoptimeout>
   <onfailure action="restart" delay="10 sec"/>
   <resetfailure>1 hour</resetfailure>
   <logpath>$(& $esc (Join-Path $dataDir "logs"))</logpath>
@@ -257,8 +258,15 @@ if (-not $Force -and $existing -and $serverCurrent -and $depsCurrent -and $xmlCu
     }
 }
 
+# Start two minutes after boot, when the network is up, and restart on any
+# failure (not only crashes). Applied on every run; it changes nothing if set.
+Invoke-Native "sc.exe" @("config", $serviceName, "start=", "delayed-auto") | Out-Null
+Invoke-Native "sc.exe" @("failureflag", $serviceName, "1") | Out-Null
+Invoke-Native "sc.exe" @("failure", $serviceName, "reset=", "3600",
+                         "actions=", "restart/10000/restart/10000/restart/60000") | Out-Null
+
 if ((Get-Service -Name $serviceName).Status -ne 'Running') { Start-Service -Name $serviceName }
-Write-Host "  Service           : $serviceName running (automatic start, restarts on crash)" -ForegroundColor Cyan
+Write-Host "  Service           : $serviceName running (starts after boot, restarts on failure)" -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 New-Item -ItemType Directory -Force -Path $TdlDir    | Out-Null
