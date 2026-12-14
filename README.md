@@ -88,7 +88,7 @@ Originally based on
 GitHub Actions builds the DLL on every push. Tag a version to publish a release:
 
 ```bash
-git tag v1.2.0 && git push origin v1.2.0
+git tag v1.2.1 && git push origin v1.2.1
 ```
 
 The release has `TallyWhatsAppSender.zip`, which holds the built DLL, the TDL,
