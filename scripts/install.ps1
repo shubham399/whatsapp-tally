@@ -1,16 +1,19 @@
-# Installs the add-on:
-#   1. removes files left behind by older (Selenium based) versions,
-#   2. copies TallyWhatsappSender.dll next to Tally.exe,
-#   3. copies the TDL into the TDL folder,
-#   4. creates the PDF output folder,
-#   5. registers the COM DLL with BOTH the 32-bit and 64-bit regasm,
-#   6. opens the WhatsApp QR login step in a normal (non-admin) window.
+# Installs the add-on and everything it needs:
+#   1. Node.js LTS (through winget) when it is missing,
+#   2. the WhatsApp service (service\server.js + npm packages + Chrome for it),
+#      registered as the Windows service "TallyWhatsApp" with WinSW. It starts
+#      at boot and is restarted automatically when it crashes,
+#   3. removes files left behind by older (Selenium / Chrome based) versions,
+#   4. copies TallyWhatsappSender.dll next to Tally.exe and registers it with
+#      BOTH the 32-bit and 64-bit regasm,
+#   5. copies the TDL and creates the PDF output folder,
+#   6. opens the WhatsApp QR page and waits until the phone is linked.
 #
-# Run it from any PowerShell window; it self-elevates (UAC prompt):
+# Run it from the release zip (or a repository with a built DLL) in any
+# PowerShell window; it self-elevates (UAC prompt):
 #   powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 #
-# Add -SkipLogin to leave the QR login for later:
-#   powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -SkipLogin
+# Add -SkipLogin to leave the QR scan for later (open http://127.0.0.1:9340/).
 
 param(
     [string]$TallyDir  = "C:\Program Files\TallyPrime",
@@ -48,11 +51,19 @@ if (-not $isAdmin) {
 
 $ErrorActionPreference = "Stop"
 
-$root  = Split-Path -Parent $PSScriptRoot
-$build = Join-Path $root "src\TallyWhatsappSender\bin\Release"
-$dll   = Join-Path $build "TallyWhatsappSender.dll"
+$root = Split-Path -Parent $PSScriptRoot
 
-if (-not (Test-Path $dll))   { throw "Build first - '$dll' not found. Run scripts\build.ps1." }
+# The release zip has the DLL at its root; a local build has it under bin.
+$build = $null
+foreach ($candidate in @($root, (Join-Path $root "src\TallyWhatsappSender\bin\Release"))) {
+    if (Test-Path (Join-Path $candidate "TallyWhatsappSender.dll")) { $build = $candidate; break }
+}
+if (-not $build) {
+    throw ("TallyWhatsappSender.dll not found. Download TallyWhatsAppSender.zip from the GitHub release " +
+           "and run scripts\install.ps1 from inside it (or build with scripts\build.ps1).")
+}
+$dll = Join-Path $build "TallyWhatsappSender.dll"
+
 if (-not (Test-Path $TallyDir)) { throw "Tally folder not found: '$TallyDir'. Pass the correct -TallyDir." }
 
 # Copying over a running Tally fails (loaded DLLs are locked) and can leave a
@@ -61,33 +72,138 @@ if (Get-Process -Name "Tally" -ErrorAction SilentlyContinue) {
     throw "TallyPrime is running. Close it, then run the installer again so the DLLs next to Tally.exe can be replaced."
 }
 
-function Resolve-Chrome {
-    $candidates = New-Object System.Collections.Generic.List[string]
+function Invoke-Native {
+    param([string]$Exe, [string[]]$Arguments, [switch]$Echo)
 
-    $registered = Get-ItemProperty `
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe' `
-        -ErrorAction SilentlyContinue
-    if ($registered) { $candidates.Add($registered.'(default)') }
-
-    foreach ($variable in @("ProgramFiles", "ProgramFiles(x86)", "LocalAppData")) {
-        $root = [Environment]::GetEnvironmentVariable($variable)
-        if ($root) { $candidates.Add((Join-Path $root "Google\Chrome\Application\chrome.exe")) }
+    # A native command writing to stderr becomes a terminating error while
+    # $ErrorActionPreference is 'Stop', so relax it for the call and let the
+    # exit code decide what happened.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $Exe @Arguments 2>&1
+        $code   = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
     }
+    $lines = @($output | ForEach-Object { "$_" })
+    if ($Echo) { $lines | ForEach-Object { Write-Host "  $_" } }
 
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path $candidate)) { return (Resolve-Path $candidate).Path }
-    }
+    return [pscustomobject]@{ ExitCode = $code; Lines = $lines }
+}
 
+# === Node.js ================================================================
+$serviceName = "TallyWhatsApp"
+$dataDir     = Join-Path $env:ProgramData "TallyWhatsAppSender"
+$appDir      = Join-Path $dataDir "app"
+$serviceUrl  = "http://127.0.0.1:9340"
+
+function Find-Node {
+    $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
+                [Environment]::GetEnvironmentVariable("Path", "User")
+    $cmd = Get-Command node.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $default = Join-Path $env:ProgramFiles "nodejs\node.exe"
+    if (Test-Path $default) { return $default }
     return $null
 }
+
+$node = Find-Node
+if (-not $node) {
+    Write-Host "Node.js not found - installing Node.js LTS with winget ..." -ForegroundColor Cyan
+    if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+        throw "winget is not available. Install Node.js LTS from https://nodejs.org and run the installer again."
+    }
+    $run = Invoke-Native "winget.exe" @("install", "-e", "--id", "OpenJS.NodeJS.LTS", "--scope", "machine",
+                                        "--silent", "--accept-source-agreements", "--accept-package-agreements") -Echo
+    $node = Find-Node
+    if (-not $node) { throw "Node.js installation failed (winget exit $($run.ExitCode))." }
+}
+$nodeVersion = (Invoke-Native $node @("--version")).Lines -join ""
+Write-Host "  Node.js           : $node ($nodeVersion)" -ForegroundColor Cyan
+if ($nodeVersion -match '^v(\d+)\.' -and [int]$Matches[1] -lt 18) {
+    throw "Node.js $nodeVersion is too old; 18 or newer is needed. Update Node.js and run the installer again."
+}
+$npm = Join-Path (Split-Path $node) "npm.cmd"
+
+# === WhatsApp service =======================================================
+# Stop the running service first: node.exe holds the files it loaded.
+$existing = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+if ($existing -and $existing.Status -ne 'Stopped') {
+    Write-Host "Stopping the $serviceName service ..." -ForegroundColor Cyan
+    Stop-Service -Name $serviceName -Force
+}
+
+New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+foreach ($name in @("server.js", "package.json", "package-lock.json")) {
+    Copy-Item (Join-Path $root "service\$name") $appDir -Force
+}
+
+# puppeteer downloads its own Chrome during npm ci. Point it at a machine-wide
+# folder so the service (LocalSystem) finds the same copy.
+$env:PUPPETEER_CACHE_DIR = Join-Path $dataDir "puppeteer"
+Write-Host "Installing the WhatsApp service packages (downloads Chrome, takes a minute) ..." -ForegroundColor Cyan
+Push-Location $appDir
+try {
+    $run = Invoke-Native $npm @("ci", "--omit=dev", "--no-audit", "--no-fund") -Echo
+} finally {
+    Pop-Location
+}
+if ($run.ExitCode -ne 0) { throw "npm ci failed with exit code $($run.ExitCode)." }
+
+# WinSW turns node.exe into a real Windows service: start at boot, restart on
+# crash, rolling logs. The exact release file is pinned by its SHA-256.
+$winswUrl  = "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW.NET4.exe"
+$winswHash = "923111C7142B3DC783A3C722B19B8A21BCB78222D7A136AC33F0CA8A29F4CB66"
+$winsw     = Join-Path $appDir "TallyWhatsAppService.exe"
+
+if (-not (Test-Path $winsw) -or (Get-FileHash $winsw -Algorithm SHA256).Hash -ne $winswHash) {
+    Write-Host "Downloading WinSW ..." -ForegroundColor Cyan
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest -Uri $winswUrl -OutFile $winsw -UseBasicParsing
+    if ((Get-FileHash $winsw -Algorithm SHA256).Hash -ne $winswHash) {
+        Remove-Item $winsw -Force
+        throw "The downloaded WinSW does not match the expected SHA-256. Not installing it."
+    }
+}
+
+$esc = { param($v) [Security.SecurityElement]::Escape($v) }
+$xml = @"
+<service>
+  <id>$serviceName</id>
+  <name>Tally WhatsApp Sender</name>
+  <description>Sends Tally invoice PDFs on WhatsApp (whatsapp-web.js on $serviceUrl).</description>
+  <executable>$(& $esc $node)</executable>
+  <arguments>server.js</arguments>
+  <workingdirectory>$(& $esc $appDir)</workingdirectory>
+  <startmode>Automatic</startmode>
+  <env name="WA_DATA_DIR" value="$(& $esc $dataDir)"/>
+  <env name="PUPPETEER_CACHE_DIR" value="$(& $esc $env:PUPPETEER_CACHE_DIR)"/>
+  <onfailure action="restart" delay="10 sec"/>
+  <resetfailure>1 hour</resetfailure>
+  <logpath>$(& $esc (Join-Path $dataDir "logs"))</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>
+"@
+Set-Content -Path (Join-Path $appDir "TallyWhatsAppService.xml") -Value $xml -Encoding UTF8
+
+if (-not $existing) {
+    Write-Host "Registering the $serviceName Windows service ..." -ForegroundColor Cyan
+    $run = Invoke-Native $winsw @("install") -Echo
+    if ($run.ExitCode -ne 0) { throw "WinSW install failed with exit code $($run.ExitCode)." }
+}
+Start-Service -Name $serviceName
+Write-Host "  Service           : $serviceName (automatic start, restarts on crash)" -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 New-Item -ItemType Directory -Force -Path $TdlDir    | Out-Null
 
 # === remove what older versions installed ===================================
 # Up to 1.0.13 the add-on used Selenium and copied a driver plus a pile of
-# System.*.dll files next to Tally.exe. 1.1.0 talks to Chrome over DevTools and
-# has no dependencies at all, so those files are dead weight - and worse, Tally
+# System.*.dll files next to Tally.exe. 1.2.0 needs none of them, and Tally
 # can end up loading a stale copy of System.Text.Json instead of its own.
 $legacyFiles = @(
     "Selenium.WebDriver.dll",
@@ -181,27 +297,6 @@ foreach ($regasm in $regasms) {
 # COM object. So do exactly that - once from a 64-bit PowerShell and once from a
 # 32-bit one - and report the exception if it fails.
 
-function Invoke-Native {
-    param([string]$Exe, [string[]]$Arguments)
-
-    # A native command writing to stderr becomes a terminating error while
-    # $ErrorActionPreference is 'Stop', so relax it for the call and let the
-    # exit code decide what happened.
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $output = & $Exe @Arguments 2>&1
-        $code   = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previous
-    }
-
-    return [pscustomobject]@{
-        ExitCode = $code
-        Lines    = @($output | Where-Object { $_ -is [string] })
-    }
-}
-
 # --- which architecture is the Tally executable? -----------------------------
 $tallyBits = $null
 $tallyExe  = Get-ChildItem $TallyDir -Filter "Tally*.exe" -ErrorAction SilentlyContinue |
@@ -277,51 +372,43 @@ if ($status -eq "OK") {
     Write-Warning "COM activation failed for the architecture Tally uses - Tally will not be able to call the add-on."
 }
 
-# === Chrome =================================================================
-$chrome = Resolve-Chrome
-if ($chrome) {
-    Write-Host "  Google Chrome     : $chrome" -ForegroundColor Cyan
-} else {
-    Write-Warning ("Google Chrome was not found. The add-on needs Chrome for WhatsApp Web. " +
-                   "Install it, then run scripts\login.ps1.")
+# === WhatsApp login =========================================================
+# The service shows the QR code at $serviceUrl. Open it in the logged-on
+# user's browser (through explorer.exe, so not elevated) and wait for the scan.
+function Get-ServiceState {
+    try { return (Invoke-RestMethod -Uri "$serviceUrl/health" -TimeoutSec 5).state } catch { return $null }
 }
 
-# === WhatsApp login =========================================================
-# Chrome refuses to run elevated, and this script is elevated, so the login
-# helper is started through explorer.exe, which launches it as the logged-on
-# user. It opens the add-on's own Chrome profile and waits for the QR scan.
-if ($SkipLogin) {
-    Write-Host ""
-    Write-Host "Skipping the WhatsApp login step (-SkipLogin). Run scripts\login.ps1 when ready."
-} elseif (-not $chrome) {
-    Write-Host ""
-    Write-Host "After installing Chrome, run scripts\login.ps1 to link WhatsApp."
+Write-Host ""
+$state = $null
+$deadline = (Get-Date).AddSeconds(90)
+while ((Get-Date) -lt $deadline) {
+    $state = Get-ServiceState
+    if ($state -and $state -ne "starting") { break }
+    Start-Sleep -Seconds 3
+}
+
+if (-not $state) {
+    Write-Warning ("The WhatsApp service did not answer on $serviceUrl. Check the logs in " +
+                   (Join-Path $dataDir "logs") + ".")
+} elseif ($state -eq "ready") {
+    Write-Host "WhatsApp is already linked." -ForegroundColor Green
+} elseif ($SkipLogin) {
+    Write-Host "Skipping the WhatsApp login (-SkipLogin). Open $serviceUrl/ and scan the QR code when ready."
 } else {
-    $login = Join-Path $PSScriptRoot "login.ps1"
-    if (-not (Test-Path $login)) {
-        Write-Warning "login.ps1 was not found next to install.ps1. Run it from the repository folder."
+    Write-Host "Opening $serviceUrl/ - scan the QR code with your phone:" -ForegroundColor Cyan
+    Write-Host "  WhatsApp > Settings > Linked devices > Link a device"
+    Start-Process -FilePath "explorer.exe" -ArgumentList "$serviceUrl/"
+
+    $deadline = (Get-Date).AddMinutes(5)
+    while ((Get-Date) -lt $deadline -and $state -ne "ready") {
+        Start-Sleep -Seconds 3
+        $state = Get-ServiceState
+    }
+    if ($state -eq "ready") {
+        Write-Host "WhatsApp is linked." -ForegroundColor Green
     } else {
-        Write-Host ""
-        Write-Host "Starting the WhatsApp login step in a normal (non-admin) window ..." -ForegroundColor Cyan
-        Write-Host "Scan the QR code with your phone: WhatsApp > Settings > Linked devices > Link a device."
-
-        $cmdPath = Join-Path $env:TEMP "tally-whatsapp-login.cmd"
-        $lines = @(
-            "@echo off"
-            "title WhatsApp login for Tally"
-            "powershell -NoProfile -ExecutionPolicy Bypass -File `"$login`""
-            "echo."
-            "pause"
-        )
-        Set-Content -Path $cmdPath -Value ($lines -join "`r`n") -Encoding ASCII
-
-        try {
-            Start-Process -FilePath "explorer.exe" -ArgumentList "`"$cmdPath`"" -ErrorAction Stop
-        } catch {
-            Write-Warning ("Could not open the login window automatically: " + $_.Exception.Message)
-            Write-Host "Run it yourself in a normal PowerShell window:"
-            Write-Host "  powershell -ExecutionPolicy Bypass -File `"$login`""
-        }
+        Write-Warning "Not linked yet. Open $serviceUrl/ and scan the QR code; the service keeps waiting."
     }
 }
 
@@ -332,4 +419,4 @@ Write-Host "  1. Load the TDL in Tally: F1 > TDLs & Add-Ons > F4 (Manage Local T
 Write-Host "     enable 'Load selected TDL files on startup' and add"
 Write-Host "     $TdlDir\WhatsAppSender.tdl"
 Write-Host "  2. Restart TallyPrime so it picks up the COM registration."
-Write-Host "  3. Save a Sales voucher; the QR login is already handled by step 6."
+Write-Host "  3. Save a Sales or POS voucher for a party with a mobile number."

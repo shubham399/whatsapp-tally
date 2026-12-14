@@ -1,18 +1,16 @@
 # Tally WhatsApp Sender (TallyPrime 2.1 · Windows 11)
 
-Send a **Sales invoice as a PDF** to the party's **mobile number** on
-**WhatsApp Web (`web.whatsapp.com`) in Google Chrome**, directly from Tally.
+Send a **Sales or POS invoice as a PDF** to the party's **mobile number** on
+WhatsApp, directly from Tally.
 
-When you save a Sales voucher, Tally reads the party's mobile number from the
-ledger. If the party has one, Tally asks whether to send the invoice on WhatsApp;
-if you say yes, it exports the voucher to PDF and hands the job to a small helper
-that drives Chrome on WhatsApp Web and sends the file. Parties **without** a
-mobile number are skipped silently — no prompt, no export.
+When you save a voucher, Tally reads the party's mobile number from the ledger.
+If the party has one, Tally asks whether to send the invoice on WhatsApp. If you
+say yes, it exports the voucher to PDF and hands it to a small WhatsApp service
+running on the same PC, which sends the file. Parties **without** a mobile
+number are skipped silently: no prompt, no export.
 
 Originally based on
-[`tejavarma-aln/TallyWhatsappSender`](https://github.com/tejavarma-aln/TallyWhatsappSender),
-rebuilt for TallyPrime 2.1 / .NET Framework 4.8 **without Selenium and without
-chromedriver**.
+[`tejavarma-aln/TallyWhatsappSender`](https://github.com/tejavarma-aln/TallyWhatsappSender).
 
 ---
 
@@ -27,39 +25,34 @@ chromedriver**.
                                      │  3. EXPORT REPORT  -> PDF             │
                                      │  4. EXEC COM INTERFACE WhatsAppEngine │
                                      └───────────────┬───────────────────────┘
-                                                     │ COM (IDispatch)
+                                                     │ COM
                                                      ▼
                                      ┌───────────────────────────────────────┐
                                      │ TallyWhatsappSender.dll  (C#)         │
-                                     │  starts Chrome with its own profile   │
-                                     │  talks DevTools protocol (CDP)        │
-                                     │  web.whatsapp.com -> PDF + caption    │
+                                     │  checks numbers + PDF, archives copy  │
+                                     └───────────────┬───────────────────────┘
+                                                     │ POST http://127.0.0.1:9340/send
+                                                     ▼
+                                     ┌───────────────────────────────────────┐
+                                     │ Windows service "TallyWhatsApp"       │
+                                     │  node service\server.js               │
+                                     │  whatsapp-web.js -> PDF + caption     │
                                      └───────────────────────────────────────┘
 ```
 
-Why a COM DLL? Tally's TDL cannot launch programs or attach files by itself. The
-documented way to reach outside Tally is a **COM Interface**
-(`[COM Interface: ...]` + `EXEC COM INTERFACE`), which Tally has supported since
-Tally.ERP 9 Release 4.6. The DLL does the browser automation.
-
-### Why there is no Selenium
-
-Chrome is driven over the **DevTools protocol** — the same remote-debugging
-interface Chrome DevTools uses:
-
-1. Chrome is started with `--remote-debugging-port=9339` and a dedicated
-   `--user-data-dir`.
-2. The DLL connects to the browser over `ClientWebSocket` (built into .NET).
-3. It attaches to the existing tab, navigates it, clicks with
-   `Input.dispatchMouseEvent`, types with `Input.insertText`, and hands the PDF
-   to the page with `DOM.setFileInputFiles`.
-4. Delivery is confirmed by counting the document bubbles
-   (`div[data-testid='document-thumb']`) whose title contains the file name.
-
-The result is one ~44 KB assembly with **no third-party dependencies** — no
-chromedriver, no Selenium Manager, no `System.*.dll` next to Tally.exe, and no
-assembly binding redirects. That matters because the DLL lives inside Tally's
-process, where Tally owns the config file and a redirect cannot be added.
+* Tally's TDL cannot start programs or attach files, so it calls a **COM DLL**
+  (`[COM Interface: ...]` + `EXEC COM INTERFACE`).
+* The DLL posts the job to the **WhatsApp service** and shows its one-line
+  answer (`Success: ...` or `Error: ...`). It never retries: a failed send is
+  reported as failed.
+* The service is a Node.js app built on
+  [`whatsapp-web.js`](https://github.com/pedroslopez/whatsapp-web.js). It keeps
+  WhatsApp linked all the time, so a send takes a few seconds and no browser
+  window opens. It is registered as a Windows service with
+  [WinSW](https://github.com/winsw/winsw): it starts at boot and is restarted
+  automatically if it crashes.
+* The service listens on `127.0.0.1` only and answers only requests addressed to
+  `127.0.0.1` or `localhost`, so other machines and web pages cannot use it.
 
 ---
 
@@ -68,131 +61,81 @@ process, where Tally owns the config file and a redirect cannot be added.
 | Path | Purpose |
 | --- | --- |
 | `TDL/WhatsAppSender.tdl` | The Tally TDL: form hook, PDF export, COM call, settings. |
-| `src/TallyWhatsappSender/WhatsAppSender.cs` | The COM class: Chrome launch, numbers, archive, log. |
-| `src/TallyWhatsappSender/WhatsAppAutomation.cs` | The WhatsApp Web flow and every selector. |
-| `src/TallyWhatsappSender/Cdp.cs` | Tiny JSON reader + DevTools protocol client (no packages). |
-| `src/TallyWhatsappSender/TallyWhatsappSender.csproj` | Project file (`net48`, `AnyCPU`, unsigned). |
-| `scripts/build.ps1` | Builds the DLL. |
-| `scripts/install.ps1` | Installs the DLL + TDL, registers COM, starts the QR login. |
-| `scripts/login.ps1` | Opens the add-on's Chrome profile and waits for the QR scan. |
-| `scripts/uninstall.ps1` | Unregisters and removes files (keeps the WhatsApp login). |
+| `src/TallyWhatsappSender/WhatsAppSender.cs` | The COM class: numbers, PDF path, archive, log, call to the service. |
+| `service/server.js` | The WhatsApp service (express + whatsapp-web.js). |
+| `service/test/` | Tests for the service (`npm test`). |
+| `scripts/install.ps1` | Installs everything: Node.js, the service, the DLL, the TDL, the QR login. |
+| `scripts/uninstall.ps1` | Removes the service, the DLL and the TDL (keeps the WhatsApp login). |
 | `scripts/selftest.ps1` | Sends a PDF through the installed COM object, without Tally. |
-| `test/` | Developer harness: mock WhatsApp page + live CDP test. |
+| `scripts/build.ps1` | Builds the DLL locally (only needed if you do not use the release zip). |
+| `.github/workflows/build.yml` | Builds the DLL, tests the service and publishes the release zip. |
 
 ---
 
 ## Requirements
 
 * **Windows 11**
-* **TallyPrime 2.1** or later (32-bit or 64-bit — the add-on handles both)
-* **Google Chrome** installed
+* **TallyPrime 2.1** or later (32-bit or 64-bit; the add-on handles both)
 * **.NET Framework 4.8** (already present on Windows 11)
-* To build: the **.NET SDK** (`dotnet`) — [download](https://dotnet.microsoft.com/download)
-* Internet access so Chrome can load WhatsApp Web
-
-There is **nothing to download** at install time (the old ChromeDriver step is
-gone).
+* Internet access. The installer gets **Node.js LTS** with `winget` if it is
+  missing, and `npm` downloads the service's packages and its own copy of Chrome.
 
 ---
 
 ## Build
 
-From the repository root (run the script with the execution policy bypassed so
-it works even when scripts are blocked):
+GitHub Actions builds the DLL on every push. Tag a version to publish a release:
+
+```bash
+git tag v1.2.0 && git push origin v1.2.0
+```
+
+The release has `TallyWhatsAppSender.zip`, which holds the built DLL, the TDL,
+the service and the scripts. The shop PC needs no .NET SDK.
+
+To build locally instead, install the [.NET SDK](https://dotnet.microsoft.com/download) and run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-or directly:
-
-```powershell
-dotnet build .\src\TallyWhatsappSender\TallyWhatsappSender.csproj -c Release
-```
-
-Output lands in `src\TallyWhatsappSender\bin\Release\` and contains only
-`TallyWhatsappSender.dll` and its `.pdb`.
-
-> `-ExecutionPolicy Bypass` applies to that one invocation only — it does **not**
-> change the machine-wide policy.
-
 ---
 
 ## Install
 
-From any PowerShell window:
+1. Download `TallyWhatsAppSender.zip` from the latest GitHub release and unzip it.
+2. Close TallyPrime.
+3. In the unzipped folder, run:
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
-```
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
+   ```
 
-The script **self-elevates**: it detects that it is not running as Administrator,
-prompts for UAC, and reopens itself in an elevated window automatically. You do
-not need to open an Administrator window first.
+The script asks for Administrator rights (UAC) by itself. It will:
 
-> If the script is blocked with *"…cannot be loaded because running scripts is
-> disabled on this system"*, the `-ExecutionPolicy Bypass` form above runs it for
-> that one invocation only and does not change the machine-wide policy. From
-> inside a PowerShell window you can alternatively unblock the current session
-> once with `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`.
+1. install **Node.js LTS** with `winget` if `node.exe` is not found,
+2. copy the service to `C:\ProgramData\TallyWhatsAppSender\app`, run `npm ci`
+   there, and register the **`TallyWhatsApp`** Windows service (WinSW, pinned
+   by SHA-256). The service starts at boot and restarts 10 seconds after a crash,
+3. remove files left by the old Selenium versions from the Tally folder,
+4. copy `TallyWhatsappSender.dll` next to `Tally.exe` (`-TallyDir`), register
+   it with **both** the 32-bit and 64-bit `regasm /codebase`, and check that the
+   COM object can be created,
+5. copy the TDL (`-TdlDir`) and create the PDF folder (`-OutputDir`),
+6. open **http://127.0.0.1:9340/** in your browser and wait up to 5 minutes for
+   you to scan the QR code: **WhatsApp → Settings → Linked devices → Link a
+   device**. Add `-SkipLogin` to do this later.
 
-This will:
+> `regasm` prints the warning `RA0000` because the assembly is unsigned. That is
+> expected.
 
-1. remove files left behind by the Selenium versions (≤ 1.0.13):
-   `WebDriver.dll`, `chromedriver.exe`, the `System.*.dll` set and the
-   `selenium-manager` folder next to `Tally.exe`,
-2. copy `TallyWhatsappSender.dll` into the Tally working folder
-   (default `C:\Program Files\TallyPrime` — change with `-TallyDir`),
-3. copy the TDL into the TDL folder
-   (default `C:\Users\Admin\OneDrive\TDL` — change with `-TdlDir`),
-4. create the PDF export folder
-   (default `C:\Users\Admin\OneDrive\Export` — change with `-OutputDir`),
-5. register the COM DLL with **both** the 32-bit and 64-bit
-   `regasm /codebase` (so it works whichever architecture TallyPrime is), then
-   verify activation from both registry views and print the result,
-6. open **`scripts\login.ps1`** in a normal (non-admin) window so you can scan
-   the WhatsApp QR code right away.
+Running the installer again updates everything and keeps the WhatsApp link.
 
-> Chrome refuses to run elevated, so step 6 is started through `explorer.exe`,
-> which launches it as the logged-on user.
+### Link WhatsApp later, or again
 
-The installation report looks like this:
-
-```
-  Tally executable  : C:\Program Files\TallyPrime\Tally.exe -> 64-bit (x64)
-  COM activation (64-bit) : OK
-  COM activation (32-bit) : OK
-COM registration OK for the architecture Tally uses (64-bit).
-  Google Chrome     : C:\Program Files\Google\Chrome\Application\chrome.exe
-```
-
-> `regasm` prints the advisory warning `RA0000` because the assembly is
-> intentionally unsigned. That is harmless and not an error.
-
-### Link WhatsApp (QR code)
-
-The installer starts this for you. To do it later, or after WhatsApp logs the
-device out:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\login.ps1
-```
-
-It opens `web.whatsapp.com` in the add-on's own Chrome profile and waits for you
-to scan the code (**WhatsApp → Settings → Linked devices → Link a device**).
-When the chat list appears it closes Chrome again.
-
-Add `-KeepOpen` to leave the Chrome window open, and `-TimeoutSeconds 600` for a
-longer window.
-
-The profile is a normal, persistent folder:
-
-```
-%LOCALAPPDATA%\TallyWhatsAppSender\chrome-profile
-```
-
-so the link survives restarts and Windows updates. It is completely separate
-from your everyday Chrome profile.
+Open **http://127.0.0.1:9340/** on the Tally PC. It shows the QR code when
+WhatsApp is not linked, and "WhatsApp is linked" when it is. The link is stored
+in `C:\ProgramData\TallyWhatsAppSender\wwebjs-auth` and survives restarts.
 
 ### Load the TDL in Tally
 
@@ -205,97 +148,80 @@ from your everyday Chrome profile.
 
 ## Usage
 
-1. Create or open a **Sales voucher**.
+1. Create a **Sales** or **POS** voucher.
 2. Make sure the party ledger has the mobile number:
    *Ledger → F12 → Provide Contact Details = Yes → **Mobile No.***
-   Enter a **10-digit** number; `91` is added automatically. (You may put several
-   comma-separated numbers to send to more than one contact.)
+   Enter a **10-digit** number; `91` is added automatically. You may put several
+   comma-separated numbers to send to more than one contact.
 3. Save the voucher (**Ctrl+A**). If the party has a mobile number, Tally asks
-   *"Send this invoice on WhatsApp?"*; parties without one are skipped silently.
-4. The invoice is exported and Chrome opens WhatsApp Web in the dedicated
-   profile. The PDF is attached, the caption is typed, Send is clicked, and the
-   DLL verifies that a new document bubble appeared in the chat.
+   *"Send this invoice on WhatsApp?"*. Parties without one, like Cash or
+   "Not Applicable" on a POS sale, are skipped silently.
+4. The invoice is exported and sent. Tally waits until the service answers, then
+   shows the result in a message box:
+   * `Success: invoice sent on WhatsApp to 919876543210`
+   * `Error: ...`, for example `WhatsApp is not logged in on this PC`,
+     `919876543210 is not on WhatsApp`, or
+     `the WhatsApp service on this PC is not answering`.
 
-   Tally is blocked while this runs, so nothing else needs to be clicked in
-   Tally — the result appears in a message box raised by the DLL.
+A send counts as done only when WhatsApp's server confirms it got the message.
 
-### What the result looks like
+The PDF is written to `WAFolder\WhatsApp_Invoice.pdf`, and the DLL keeps a dated
+copy in `WAFolder\sent\`.
 
-* Success: `Success: invoice sent on WhatsApp to 919876543210`
-* Failure: anything starting with `Error:` — the message names the stage
-  (`WhatsApp Web is not logged in`, `the document preview did not appear`,
-  `the Send click … did not produce a message`, …).
-
-The **result is always shown in a message box raised by the DLL itself**. The
-TDL has no `Msg Box` for it, because not every TallyPrime build fills
-`$$LastResult` with the COM return value — an empty box made failures look like
-silence.
-
-* The send is **verified**: after the Send click, a new document bubble with the
-  invoice file name must appear in the chat. If it does not, the click is
-  retried once (Enter in the caption box) and then reported as an error rather
-  than a false success.
-* The PDF is written to `WAFolder\WhatsApp_Invoice.pdf`. The DLL keeps a dated
-  copy in `WAFolder\sent\`.
-* Chrome is started for the send and closed again afterwards. The WhatsApp
-  login stays in the profile, so no QR scan is needed after the first time.
+> **POS invoices:** the hook is on the `Sales Color` form, which POS vouchers
+> (Sales class, "Use for POS invoicing" = Yes) are expected to use as well. This
+> has not been checked on a real POS screen yet. If saving a POS invoice for a
+> party with a mobile number shows no WhatsApp prompt, POS uses another form:
+> add the same `On : Form Accept` line to that form in the TDL.
 
 ---
 
 ## Test without Tally
 
-`scripts/selftest.ps1` calls the installed COM object directly, so the Chrome /
-WhatsApp Web part can be tested without saving a voucher:
+`scripts/selftest.ps1` calls the installed COM object directly:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\selftest.ps1 -Number 9876543210
 powershell -ExecutionPolicy Bypass -File .\scripts\selftest.ps1 -Number 9876543210 -Pdf C:\path\invoice.pdf
 ```
 
-It prints the result and the last 30 log lines. Without `-Pdf` it picks the
-newest PDF in `OneDrive\Export`, the Desktop, Downloads or Documents. It uses
-`SendSilent` (same flow, no result dialog), so no Administrator rights and no
-Tally restart are needed.
+It prints the result and the last 30 lines of the DLL log. Without `-Pdf` it
+picks the newest PDF in `OneDrive\Export`, the Desktop, Downloads or Documents.
 
-For development there is also a harness in `test/`:
+The service has its own tests:
 
-```powershell
-dotnet run --project .\test\CdpHarness -- chromium .\test\mock-whatsapp.html
-```
-
-That runs the whole attach → caption → send → verify flow against a local mock
-page (headless Chromium), no WhatsApp account required. The live modes attach to
-a real Chrome on port 9455:
-
-```
-CdpHarness --live <number> <pdf>      # send for real (scan the QR once)
-CdpHarness --inspect <number> <pdf>   # dump the live WhatsApp DOM
-CdpHarness --eval "<javascript>"      # run JavaScript in the attached tab
+```bash
+cd service && npm ci && npm test
 ```
 
 ---
 
 ## Configuration
 
-Everything you normally change lives in the `[System: Formulae]` block at the
-bottom of `TDL/WhatsAppSender.tdl`:
+The `[System: Formulae]` block at the bottom of `TDL/WhatsAppSender.tdl`:
 
 | Formula | Meaning |
 | --- | --- |
-| `WAFolder` | Folder the invoice PDF is written to (default `C:\Users\Admin\OneDrive\Export`). Created automatically if missing. |
-| `ChromeBinaryPath` | Full path to `chrome.exe`. If it is wrong, the DLL also checks the standard install folders, so a stale value does not break the add-on. |
+| `WAFolder` | Folder the invoice PDF is written to (default `C:\Users\Admin\OneDrive\Export`). Created if missing. |
+| `WAServiceUrl` | Address of the WhatsApp service (default `http://127.0.0.1:9340`). |
 | `GetContacts` | Where the number comes from (default `$LedgerMobile`). |
 | `Caption` | Text sent with the PDF. |
 
-Notes:
+Files on the PC:
 
-* A log is written to `%LOCALAPPDATA%\TallyWhatsAppSender\log.txt`, one flushed
-  line per event.
-* The Chrome profile used by the add-on lives in
-  `%LOCALAPPDATA%\TallyWhatsAppSender\chrome-profile`.
-* Chrome listens for automation on **port 9339**. If a Chrome window using the
-  add-on profile is already open without that port, the DLL closes it and starts
-  a clean one.
+| Path | What |
+| --- | --- |
+| `%LOCALAPPDATA%\TallyWhatsAppSender\log.txt` | DLL log, one line per step. |
+| `C:\ProgramData\TallyWhatsAppSender\logs\` | Service logs (rolled at 10 MB, 5 kept). |
+| `C:\ProgramData\TallyWhatsAppSender\app\` | Service code, `node_modules`, WinSW and its XML. |
+| `C:\ProgramData\TallyWhatsAppSender\wwebjs-auth\` | The WhatsApp link. Delete it to unlink. |
+
+Service commands (Administrator PowerShell):
+
+```powershell
+Get-Service TallyWhatsApp
+Restart-Service TallyWhatsApp
+```
 
 ---
 
@@ -303,30 +229,24 @@ Notes:
 
 | Symptom | Fix |
 | --- | --- |
-| Tally reports the COM call failed, or nothing happens on save | Re-run `scripts/install.ps1` (it self-elevates, registers **both** registry views and prints `COM registration OK`), then **restart TallyPrime**. |
-| Not sure if registration took | `scripts/install.ps1` ends by creating the COM object from both a 64-bit and a 32-bit PowerShell and printing `COM activation (64-bit) : OK` / `COM activation (32-bit) : OK`, plus the architecture of your Tally executable. A failure prints the raw COM error under the architecture Tally uses. |
-| *"Google Chrome was not found"* | Install Chrome. The add-on needs it for WhatsApp Web; then run `scripts\login.ps1`. |
-| *"no valid 10-digit mobile number"* | The prompt only appears when the ledger's **Mobile No.** is filled, but the value is not a usable number. Correct it on the party ledger. |
-| *"invoice PDF not found"* | The export failed. Check that `WAFolder` is writable and that the voucher print format is valid. |
-| WhatsApp Web shows a QR code | The profile is not linked yet. Run `scripts\login.ps1` and scan the code; the login is stored in the dedicated profile, so this is needed only once (or after removing the device on your phone). |
-| *"WhatsApp Web is not logged in"* | The 5-minute QR window expired. Save the voucher again, or run `scripts\login.ps1` first. |
-| `opening https://web.whatsapp.com` is the last log line | Chrome loaded the page but the chat list never appeared. Check the machine's internet connection and whether WhatsApp Web is reachable in Chrome. |
-| `Chrome started but its automation port 9339 did not open` | Another Chrome is using the add-on profile. Close it and try again; the log names the process it closed, if any. |
-| `resolved pdf = … (exists = False)` | The PDF export did not produce the file. Check `WAFolder` and that the report exports (see `SVPrintFileName`/`SVExportFormat`). |
-| `document preview did not appear` / attachment not sent | WhatsApp Web's page markup changed. Update the selector lists at the top of `WhatsAppAutomation.cs` (`AttachButtonXPaths`, `DocumentMenuItemXPaths`, `CaptionBoxXPaths`, `SendButtonXPaths`). The log prints the element it clicked at each step, which makes this quick. |
-| `the Send click … did not produce a message in the chat` | The DLL clicked Send but no new document bubble appeared, so it reports a failure instead of a false success. The log shows whether the file input, the preview and the caption box were found; compare that with the Chrome window. |
-| WhatsApp Web says the number is invalid | The normalised number is not registered on WhatsApp. The log records the number that was tried and the value from the party ledger. |
-| A stray `about:blank` tab next to WhatsApp | Fixed in 1.1.0: the DLL now reuses Chrome's existing tab instead of opening a second one. Update the DLL with `scripts\install.ps1`. |
-| Upgrading from 1.0.13 or older | Run the new `scripts/install.ps1`. It removes the old Selenium DLLs and `chromedriver.exe` from the Tally folder; nothing else is needed. |
-| The voucher is **not saved** after the prompt | On a build where `On: Form Accept` replaces the default save, add a second handler so the form is accepted explicitly (see below). |
-| TDL fails to load | Remove the line(s) the compiler complains about. The `EXPORT REPORT`/`SV*` variables are the most version-sensitive; see notes below. |
+| Tally reports the COM call failed, or nothing happens on save | Re-run `scripts/install.ps1`, which prints `COM registration OK`, then **restart TallyPrime**. |
+| *"the WhatsApp service on this PC is not answering"* | Check `Get-Service TallyWhatsApp` and the logs in `C:\ProgramData\TallyWhatsAppSender\logs\`. Re-run the installer if the service is missing. |
+| *"WhatsApp is not logged in on this PC"* | Open http://127.0.0.1:9340/ and scan the QR code, then save the voucher again. |
+| *"... is not on WhatsApp"* | The number in the party ledger has no WhatsApp account. Correct the ledger. |
+| *"WhatsApp did not confirm the message within 60 seconds"* | The PC lost its internet connection or WhatsApp is slow. Check the chat on your phone before sending again. |
+| *"no valid 10-digit mobile number"* | The ledger's **Mobile No.** is filled but is not a usable number. Correct it. |
+| *"invoice PDF not found"* | The export failed. Check that `WAFolder` is writable and the voucher print format is valid. |
+| `npm ci failed` during install | Check the internet connection (npm downloads packages and Chrome), then run the installer again. |
+| Upgrading from 1.1.0 or older | Run the new `scripts/install.ps1`. It removes the old Selenium files; the old Chrome profile in `%LOCALAPPDATA%\TallyWhatsAppSender\chrome-profile` is no longer used and can be deleted. WhatsApp must be linked once more through the QR page. |
+| The voucher is **not saved** after the prompt | See the note below. |
+| TDL fails to load | Remove the line(s) the compiler complains about. The `EXPORT REPORT`/`SV*` variables are the most version-sensitive. |
 
 ### Notes / known limitations
 
 * `On: Form Accept` runs the send routine while the voucher is being accepted.
   On TallyPrime the voucher is still saved normally, so the function does **not**
   re-issue `FORM ACCEPT`. If a particular build leaves the voucher unsaved, add a
-  second `On` handler so the default accept is restored *after* the send:
+  second `On` handler:
 
   ```tdl
   [#Form: Sales Color]
@@ -334,17 +254,16 @@ Notes:
       On : Form Accept : Yes : Form Accept
   ```
 
-  Only add the second line if you actually see the voucher not being saved —
-  otherwise the form may be accepted twice.
-* Browser automation of WhatsApp Web is inherently sensitive to UI changes. If a
-  send stops working after a WhatsApp Web update, the selectors in
-  `WhatsAppAutomation.cs` are the place to fix — nothing else needs to change.
-* WhatsApp Web must stay linked on that machine's Chrome profile. Removing the
-  linked device on your phone means running `scripts\login.ps1` again.
+  Only add the second line if you see the voucher not being saved, otherwise
+  the form may be accepted twice.
+* `whatsapp-web.js` drives WhatsApp Web and can break when WhatsApp changes
+  its site. The fix is usually a newer `whatsapp-web.js`: update
+  `service/package.json`, publish a new release and run the installer again.
+* The service runs as LocalSystem so it can read the PDF from any user's
+  folder. It only accepts `.pdf` paths, and only from this PC.
 * The TDL uses `SVExportFormat`, `SVPrintFileName`, `SVOpenFileAfterExport` and
-  `EXPORT REPORT` for the PDF. These are stable, but if your TallyPrime build
-  rejects one of them, delete that line and export using Tally's own print
-  configuration instead.
+  `EXPORT REPORT` for the PDF. If your TallyPrime build rejects one of them,
+  delete that line and export using Tally's own print configuration.
 
 ---
 

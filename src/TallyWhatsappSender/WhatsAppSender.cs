@@ -1,13 +1,11 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Management;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading;
 using System.Windows.Forms;
 
 namespace TallyWhatsappSender
@@ -16,10 +14,11 @@ namespace TallyWhatsappSender
     /// COM-visible bridge called from Tally TDL
     /// (see [COM Interface: WhatsAppEngine] in TDL\WhatsAppSender.tdl).
     ///
-    /// Chrome is driven over its own DevTools protocol (see Cdp.cs), so this
-    /// assembly has no third-party dependencies at all. That matters because it
-    /// lives inside Tally's process, where Tally owns the config file and no
-    /// assembly binding redirect can be added.
+    /// The WhatsApp side is a small Node service (service\server.js, built on
+    /// whatsapp-web.js) that runs on 127.0.0.1 from Windows logon. This class
+    /// checks the inputs and posts the job to it. It uses only the .NET
+    /// Framework, because it lives inside Tally's process where no assembly
+    /// binding redirect can be added.
     /// </summary>
     [ComVisible(true)]
     [Guid("9f8e7d6c-5b4a-4938-8271-6a5b4c3d2e1f")]
@@ -27,26 +26,23 @@ namespace TallyWhatsappSender
     [ClassInterface(ClassInterfaceType.AutoDual)]
     public class WhatsAppSender
     {
-        // A single local port is enough: one Tally user sends one invoice at a
-        // time, and reusing the browser keeps the WhatsApp session warm.
-        private const int DebugPort = 9339;
+        private const string DefaultServiceUrl = "http://127.0.0.1:9340";
 
-        // How long to wait for WhatsApp Web to become usable. This covers the
-        // one-time QR-code login: Chrome opens, the user scans the code with
-        // their phone, and the send continues by itself.
-        private const int LoginTimeoutSeconds = 300;
+        // The service waits up to 60 s for WhatsApp to confirm each message, so
+        // allow for a few numbers plus the PDF upload.
+        private const int SendTimeoutMs = 180000;
 
         /// <summary>
         /// Called from TDL:
-        ///   EXEC COM INTERFACE : WhatsAppEngine : contacts : pdfPath : caption : chromeBinary
+        ///   EXEC COM INTERFACE : WhatsAppEngine : contacts : pdfPath : caption : serviceUrl
         ///
         /// The outcome is displayed from here as well as returned. Not every
         /// TallyPrime build puts the COM return value into $$LastResult, and a
         /// missing dialog makes a failed send look like nothing happened at all.
         /// </summary>
-        public string Send(string contacts, string pdfPath, string caption, string chromeBinary)
+        public string Send(string contacts, string pdfPath, string caption, string serviceUrl)
         {
-            string result = Run(contacts, pdfPath, caption, chromeBinary);
+            string result = Run(contacts, pdfPath, caption, serviceUrl);
 
             try
             {
@@ -71,16 +67,16 @@ namespace TallyWhatsappSender
         /// Same as Send, but without the dialog. Used by scripts\selftest.ps1 so
         /// the flow can be exercised outside Tally without a box to click.
         /// </summary>
-        public string SendSilent(string contacts, string pdfPath, string caption, string chromeBinary)
+        public string SendSilent(string contacts, string pdfPath, string caption, string serviceUrl)
         {
-            return Run(contacts, pdfPath, caption, chromeBinary);
+            return Run(contacts, pdfPath, caption, serviceUrl);
         }
 
-        private string Run(string contacts, string pdfPath, string caption, string chromeBinary)
+        private string Run(string contacts, string pdfPath, string caption, string serviceUrl)
         {
             try
             {
-                return SendCore(contacts, pdfPath, caption, chromeBinary);
+                return SendCore(contacts, pdfPath, caption, serviceUrl);
             }
             catch (Exception ex)
             {
@@ -88,10 +84,9 @@ namespace TallyWhatsappSender
             }
         }
 
-        private string SendCore(string contacts, string pdfPath, string caption, string chromeBinary)
+        private string SendCore(string contacts, string pdfPath, string caption, string serviceUrl)
         {
             var log = new StringBuilder();
-            ChromeSession session = null;
 
             try
             {
@@ -99,11 +94,7 @@ namespace TallyWhatsappSender
                 LogFile.Line(log, "contacts = " + contacts);
                 LogFile.Line(log, "pdf      = " + pdfPath);
                 LogFile.Line(log, "caption  = " + caption);
-                LogFile.Line(log, "chrome   = " + chromeBinary);
-                LogFile.Line(log, "process  = " + (Environment.Is64BitProcess ? "64-bit" : "32-bit") +
-                                  ", CLR " + Environment.Version);
-                LogFile.Line(log, "basedir  = " + InstallDirectory());
-                LogFile.Line(log, "host dir = " + AppDomain.CurrentDomain.BaseDirectory);
+                LogFile.Line(log, "service  = " + serviceUrl);
 
                 if (string.IsNullOrWhiteSpace(pdfPath))
                 {
@@ -131,199 +122,105 @@ namespace TallyWhatsappSender
                            "Please enter a 10-digit mobile number in the party ledger.";
                 }
 
-                string profileDir = ProfileDirectory();
-                bool launched;
-                EnsureBrowser(chromeBinary, profileDir, log, out launched);
-
-                LogFile.Line(log, "profile   = " + profileDir);
-                LogFile.Line(log, "connecting to Chrome on port " + DebugPort + " ...");
-                session = ChromeSession.Attach(DebugPort, launched);
-
-                var automation = new WhatsAppAutomation(session, log);
-
-                if (!automation.EnsureLoggedIn(LoginTimeoutSeconds))
-                {
-                    return "Error: WhatsApp Web is not logged in. The Chrome window should be showing " +
-                           "a QR code - scan it with your phone (WhatsApp > Linked devices) and then " +
-                           "save the voucher again. The login is remembered, so this is needed only once.";
-                }
-
                 string archivePath = ArchiveCopy(pdfPath);
                 LogFile.Line(log, "archived = " + archivePath);
 
-                foreach (string number in numbers)
-                {
-                    LogFile.Line(log, "sending to " + number);
-
-                    string error = automation.SendOne(number, pdfPath, caption);
-                    if (error != null) return error;
-                }
-
-                return "Success: invoice sent on WhatsApp to " + string.Join(", ", numbers.ToArray());
+                string result = PostToService(serviceUrl, numbers, Path.GetFullPath(pdfPath), caption);
+                LogFile.Line(log, "service said: " + result);
+                return result;
             }
             catch (Exception ex)
             {
                 LogFile.Line(log, "ERROR " + ex.GetType().Name + ": " + ex.Message);
-                if (!string.IsNullOrEmpty(ex.StackTrace))
-                {
-                    LogFile.Line(log, ex.StackTrace);
-                }
                 return "Error: " + ex.Message;
             }
             finally
             {
-                try { if (session != null) session.Dispose(); } catch { }
                 LogFile.Line(log, "done");
                 LogFile.Separator();
             }
         }
 
-        // ----- Chrome ----------------------------------------------------------
+        // ----- local WhatsApp service ------------------------------------------
 
         /// <summary>
-        /// Makes sure a Chrome that this add-on can drive is running. Chrome is
-        /// started with a dedicated, persistent profile so the WhatsApp Web
-        /// login (the QR scan) survives restarts and the user's own Chrome
-        /// profile is never touched.
+        /// Hands the job to the Node service (service\server.js) that install.ps1
+        /// starts at logon. It answers with one "Success: ..." or "Error: ..."
+        /// line, which is returned as-is. No retry: a failed send is reported.
         /// </summary>
-        private static void EnsureBrowser(string chromeBinary, string profileDir,
-                                          StringBuilder log, out bool launched)
+        private static string PostToService(string serviceUrl, List<string> numbers, string pdfPath, string caption)
         {
-            if (ChromeSession.IsListening(DebugPort))
+            string baseUrl = string.IsNullOrWhiteSpace(serviceUrl) ? DefaultServiceUrl : serviceUrl.TrimEnd('/');
+
+            var json = new StringBuilder("{\"numbers\":[");
+            for (int i = 0; i < numbers.Count; i++)
             {
-                LogFile.Line(log, "Chrome is already listening on port " + DebugPort + " - reusing it");
-                launched = false;
-                return;
+                if (i > 0) json.Append(',');
+                json.Append(JsonString(numbers[i]));
             }
+            json.Append("],\"pdf\":").Append(JsonString(pdfPath))
+                .Append(",\"caption\":").Append(JsonString(caption ?? "")).Append('}');
+            byte[] body = Encoding.UTF8.GetBytes(json.ToString());
 
-            // A Chrome using the same profile but without the debug port would
-            // swallow the new window (Chrome allows one process per profile),
-            // and the port would never open. Such a window belongs to this
-            // add-on, so close it and start cleanly.
-            KillStaleChrome(profileDir, log);
-
-            string chrome = ResolveChrome(chromeBinary);
-            if (chrome == null)
-            {
-                throw new InvalidOperationException(
-                    "Google Chrome was not found. Install Chrome, or correct ChromeBinaryPath in the TDL.");
-            }
-
-            Directory.CreateDirectory(profileDir);
-
-            var start = new ProcessStartInfo(chrome);
-            start.UseShellExecute = false;
-            start.Arguments =
-                "--remote-debugging-port=" + DebugPort.ToString(CultureInfo.InvariantCulture) +
-                " --user-data-dir=\"" + profileDir + "\"" +
-                " --no-first-run --no-default-browser-check" +
-                " --disable-popup-blocking --disable-notifications --start-maximized" +
-                " about:blank";
-
-            LogFile.Line(log, "starting " + chrome);
-            Process.Start(start);
-
-            DateTime deadline = DateTime.UtcNow.AddSeconds(30);
-            while (DateTime.UtcNow < deadline)
-            {
-                if (ChromeSession.IsListening(DebugPort))
-                {
-                    launched = true;
-                    LogFile.Line(log, "Chrome is ready");
-                    return;
-                }
-                Thread.Sleep(300);
-            }
-
-            throw new InvalidOperationException(
-                "Chrome started but its automation port " + DebugPort + " did not open. " +
-                "If a Chrome window using the add-on's profile is already open, close it and try again.");
-        }
-
-        private static void KillStaleChrome(string profileDir, StringBuilder log)
-        {
-            try
-            {
-                using (var searcher = new ManagementObjectSearcher(
-                    "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'chrome.exe'"))
-                using (ManagementObjectCollection processes = searcher.Get())
-                {
-                    foreach (ManagementBaseObject item in processes)
-                    {
-                        string commandLine =
-                            Convert.ToString(item["CommandLine"], CultureInfo.InvariantCulture) ?? "";
-
-                        if (commandLine.IndexOf(profileDir, StringComparison.OrdinalIgnoreCase) < 0)
-                        {
-                            continue;
-                        }
-
-                        int pid;
-                        try { pid = Convert.ToInt32(item["ProcessId"], CultureInfo.InvariantCulture); }
-                        catch { continue; }
-
-                        try
-                        {
-                            Process.GetProcessById(pid).Kill();
-                            LogFile.Line(log, "closed a previous Chrome using the add-on's profile (pid " +
-                                              pid.ToString(CultureInfo.InvariantCulture) + ")");
-                        }
-                        catch { }
-                    }
-                }
-
-                Thread.Sleep(800);
-            }
-            catch (Exception ex)
-            {
-                LogFile.Line(log, "could not check for stale Chrome processes: " + ex.Message);
-            }
-        }
-
-        /// <summary>
-        /// Chrome's location from the TDL if it is valid, otherwise from the
-        /// usual install folders / the "App Paths" registry entry. A stale path
-        /// in the TDL therefore cannot break the add-on.
-        /// </summary>
-        private static string ResolveChrome(string chromeBinary)
-        {
-            if (!string.IsNullOrWhiteSpace(chromeBinary) && File.Exists(chromeBinary))
-            {
-                return chromeBinary;
-            }
-
-            var candidates = new List<string>();
-            foreach (string variable in new[] { "ProgramFiles", "ProgramFiles(x86)", "LocalAppData" })
-            {
-                string root = Environment.GetEnvironmentVariable(variable);
-                if (string.IsNullOrEmpty(root)) continue;
-                candidates.Add(Path.Combine(root, "Google", "Chrome", "Application", "chrome.exe"));
-            }
+            var request = (HttpWebRequest)WebRequest.Create(baseUrl + "/send");
+            request.Method = "POST";
+            request.ContentType = "application/json; charset=utf-8";
+            request.ContentLength = body.Length;
+            request.Timeout = SendTimeoutMs;
+            request.ReadWriteTimeout = SendTimeoutMs;
+            request.Proxy = null;
 
             try
             {
-                object registered = Microsoft.Win32.Registry.GetValue(
-                    @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
-                    "",
-                    null);
-                string path = registered as string;
-                if (!string.IsNullOrEmpty(path)) candidates.Add(path);
+                using (Stream stream = request.GetRequestStream())
+                {
+                    stream.Write(body, 0, body.Length);
+                }
+                using (var response = (HttpWebResponse)request.GetResponse())
+                {
+                    return ReadBody(response);
+                }
             }
-            catch { }
-
-            foreach (string candidate in candidates)
+            catch (WebException ex)
             {
-                if (File.Exists(candidate)) return candidate;
+                var response = ex.Response as HttpWebResponse;
+                if (response != null)
+                {
+                    using (response) return ReadBody(response);
+                }
+                return "Error: the WhatsApp service on this PC is not answering (" + baseUrl + "). " +
+                       "Sign out and back in to Windows, or run scripts\\install.ps1 again. (" + ex.Message + ")";
             }
-
-            return null;
         }
 
-        private static string ProfileDirectory()
+        private static string ReadBody(HttpWebResponse response)
         {
-            return Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "TallyWhatsAppSender", "chrome-profile");
+            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+            {
+                string text = reader.ReadToEnd().Trim();
+                return text.Length > 0 ? text : "Error: empty reply from the WhatsApp service (HTTP " + (int)response.StatusCode + ").";
+            }
+        }
+
+        private static string JsonString(string value)
+        {
+            var sb = new StringBuilder("\"");
+            foreach (char c in value)
+            {
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            return sb.Append('"').ToString();
         }
 
         // ----- phone numbers ---------------------------------------------------
@@ -364,22 +261,6 @@ namespace TallyWhatsappSender
         }
 
         // ----- misc ------------------------------------------------------------
-
-        private static string InstallDirectory()
-        {
-            try
-            {
-                string location = typeof(WhatsAppSender).Assembly.Location;
-                if (!string.IsNullOrEmpty(location))
-                {
-                    string folder = Path.GetDirectoryName(location);
-                    if (!string.IsNullOrEmpty(folder)) return folder;
-                }
-            }
-            catch { }
-
-            return AppDomain.CurrentDomain.BaseDirectory;
-        }
 
         /// <summary>
         /// Tally can hand us either an absolute path or one relative to its own
@@ -436,6 +317,43 @@ namespace TallyWhatsappSender
                 return target;
             }
             catch { return ""; }
+        }
+    }
+
+    /// <summary>
+    /// Written line by line so the file shows how far a run got even if Tally
+    /// is closed while a send is in progress.
+    /// </summary>
+    internal static class LogFile
+    {
+        public static void Line(StringBuilder log, string message)
+        {
+            string line = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "  " + message;
+            if (log != null) log.AppendLine(line);
+
+            try
+            {
+                File.AppendAllText(Path.Combine(Location(), "log.txt"), line + Environment.NewLine);
+            }
+            catch { }
+        }
+
+        public static void Separator()
+        {
+            try
+            {
+                File.AppendAllText(Path.Combine(Location(), "log.txt"), new string('-', 40) + Environment.NewLine);
+            }
+            catch { }
+        }
+
+        private static string Location()
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "TallyWhatsAppSender");
+            Directory.CreateDirectory(dir);
+            return dir;
         }
     }
 }

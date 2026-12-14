@@ -6,8 +6,9 @@
 ;;       has no mobile number, it does nothing (no prompt, no export).
 ;;    2. Asks whether the invoice should be sent on WhatsApp.
 ;;    3. Exports the current voucher to a PDF file.
-;;    4. Calls the companion COM DLL (TallyWhatsappSender.dll). The DLL opens
-;;       Google Chrome, loads https://web.whatsapp.com and sends the PDF.
+;;    4. Calls the companion COM DLL (TallyWhatsappSender.dll). The DLL hands
+;;       the PDF to the local WhatsApp service (http://127.0.0.1:9340), which
+;;       sends it with whatsapp-web.js.
 ;;
 ;;  Target : TallyPrime 2.1  (Windows 11)
 ;;  Load   : F1 > TDLs & Add-Ons > F4 (Manage Local TDLs) > load this file
@@ -18,6 +19,12 @@
 ;; ---------------------------------------------------------------------------
 ;;  Hook the Sales voucher form. When the user accepts (saves) the voucher the
 ;;  "Form Accept" event fires and we run our function.
+;;
+;;  POS invoices are Sales-class vouchers ("Use for POS invoicing" = Yes) and
+;;  are expected to go through this same form. If saving a POS invoice whose
+;;  party has a Mobile No. shows no WhatsApp prompt, POS uses another form:
+;;  add the same "On : Form Accept" line to that form. POS sales to Cash or
+;;  "Not Applicable" have no number and are skipped without a prompt.
 ;;
 ;;  On TallyPrime the voucher is still saved normally - the event is a
 ;;  notification, it does not replace the default accept, so the function does
@@ -60,7 +67,7 @@
     011 :     SET : SVOpenFileAfterExport : No
     012 :     EXPORT REPORT : . : Yes : Yes
 
-                ;; 5. Hand over to the COM DLL (Chrome / WhatsApp Web).
+                ;; 5. Hand over to the COM DLL (local WhatsApp service).
                 ;;
                 ;;    The call is made unconditionally. $$IsCOMInterfaceInvokable
                 ;;    is NOT used as a gate: it reports false on some TallyPrime
@@ -71,7 +78,7 @@
                 ;;    here - $$LastResult is not populated by every TallyPrime
                 ;;    build, and an empty box made failures look like silence.
     013 :     SET : vCaption : @@Caption
-    014 :     EXEC COM INTERFACE : WhatsAppEngine : ##vContacts : ##SVPrintFileName : ##vCaption : @@ChromeBinaryPath
+    014 :     EXEC COM INTERFACE : WhatsAppEngine : ##vContacts : ##SVPrintFileName : ##vCaption : @@WAServiceUrl
 
     015 :   End If
 
@@ -107,8 +114,8 @@
     ;; (recommended) or a path relative to the Tally working directory.
     WAFolder : "C:\\Users\\Admin\\OneDrive\\Export"
 
-    ;; Full path to Google Chrome.
-    ChromeBinaryPath : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+    ;; Address of the local WhatsApp service that install.ps1 sets up.
+    WAServiceUrl : "http://127.0.0.1:9340"
 
     ;; Party's primary mobile number, taken from the ledger's Mobile No. field.
     ;; You may store several comma separated numbers in that field.

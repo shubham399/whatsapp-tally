@@ -1,0 +1,192 @@
+// Local WhatsApp sender for the Tally add-on.
+//
+// Runs as the Windows service "TallyWhatsApp" (install.ps1 wraps it with WinSW,
+// which starts it at boot and restarts it when it crashes). It keeps one
+// whatsapp-web.js session open and listens on 127.0.0.1 only. The COM DLL
+// inside Tally posts { numbers, pdf, caption } to /send; the reply body is a
+// single "Success: ..." or "Error: ..." line that Tally shows as-is.
+//
+// Open http://127.0.0.1:9340/ in a browser to scan the WhatsApp QR code.
+
+const fs = require('fs');
+const path = require('path');
+const express = require('express');
+const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
+const QRCode = require('qrcode-terminal/vendor/QRCode');
+const QRErrorCorrectLevel = require('qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel');
+
+const PORT = Number(process.env.WA_PORT) || 9340;
+// The service sets WA_DATA_DIR to %ProgramData%\TallyWhatsAppSender. The
+// WhatsApp login lives there, so reinstalling the code keeps the link.
+const DATA_DIR = process.env.WA_DATA_DIR || path.join(__dirname, 'data');
+const ACK_TIMEOUT_MS = 60000;
+
+// WinSW writes stdout to %ProgramData%\TallyWhatsAppSender\logs.
+function log(message) {
+  console.log(`${new Date().toISOString()}  ${message}`);
+}
+
+// Validates what the DLL sends. Numbers arrive already normalised (country
+// code + digits); anything else is rejected rather than guessed at.
+function parseSendRequest(body) {
+  if (!body || typeof body !== 'object') throw new Error('request body must be JSON');
+  const { numbers, pdf, caption } = body;
+  if (!Array.isArray(numbers) || numbers.length === 0) throw new Error('no mobile number was given');
+  for (const n of numbers) {
+    if (typeof n !== 'string' || !/^\d{8,15}$/.test(n)) throw new Error(`invalid mobile number: ${n}`);
+  }
+  if (typeof pdf !== 'string' || !pdf.toLowerCase().endsWith('.pdf')) throw new Error('pdf must be a path to a .pdf file');
+  return { numbers, pdf, caption: typeof caption === 'string' ? caption : '' };
+}
+
+// Only answer requests addressed to this machine by name. A web page cannot
+// rebind its own hostname to 127.0.0.1 and drive the sender that way.
+function isLocalHost(hostHeader) {
+  return hostHeader === `127.0.0.1:${PORT}` || hostHeader === `localhost:${PORT}`;
+}
+
+function qrSvg(text) {
+  const qr = new QRCode(-1, QRErrorCorrectLevel.L);
+  qr.addData(text);
+  qr.make();
+  const size = qr.getModuleCount();
+  let d = '';
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (qr.isDark(r, c)) d += `M${c + 4} ${r + 4}h1v1h-1z`;
+    }
+  }
+  const box = size + 8;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${box} ${box}" width="320" height="320" shape-rendering="crispEdges"><rect width="${box}" height="${box}" fill="#fff"/><path d="${d}"/></svg>`;
+}
+
+// ----- WhatsApp ---------------------------------------------------------------
+
+let state = 'starting'; // starting | qr | ready
+let lastQr = null;
+
+const client = new Client({
+  authStrategy: new LocalAuth({ dataPath: path.join(DATA_DIR, 'wwebjs-auth') }),
+  webVersionCache: { type: 'local', path: path.join(DATA_DIR, 'wwebjs-cache') },
+  // The service runs as LocalSystem, where Chrome's sandbox cannot start.
+  puppeteer: { headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] },
+});
+
+client.on('qr', (qr) => {
+  state = 'qr';
+  lastQr = qr;
+  log(`not logged in - scan the QR code at http://127.0.0.1:${PORT}/`);
+});
+
+client.on('ready', () => {
+  state = 'ready';
+  lastQr = null;
+  log('WhatsApp is ready');
+});
+
+client.on('auth_failure', (message) => log(`auth failure: ${message}`));
+
+client.on('disconnected', async (reason) => {
+  log(`disconnected: ${reason} - restarting the WhatsApp session`);
+  state = 'starting';
+  try {
+    await client.destroy();
+  } catch {}
+  client.initialize().catch((err) => log(`initialize failed: ${err.message}`));
+});
+
+async function waitForServerAck(id) {
+  const deadline = Date.now() + ACK_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const msg = await client.getMessageById(id);
+    if (msg && msg.ack >= 1) return;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  throw new Error('WhatsApp did not confirm the message within 60 seconds');
+}
+
+async function sendInvoice({ numbers, pdf, caption }) {
+  if (state !== 'ready') {
+    throw new Error(
+      `WhatsApp is not logged in on this PC. Open http://127.0.0.1:${PORT}/ and scan the QR code, then save the voucher again.`,
+    );
+  }
+  if (!fs.existsSync(pdf)) throw new Error(`the invoice PDF was not found at ${pdf}`);
+
+  const media = MessageMedia.fromFilePath(pdf);
+  for (const number of numbers) {
+    const wid = await client.getNumberId(number);
+    if (!wid) throw new Error(`${number} is not on WhatsApp`);
+    const msg = await client.sendMessage(wid._serialized, media, { caption, sendMediaAsDocument: true });
+    await waitForServerAck(msg.id._serialized);
+    log(`sent ${path.basename(pdf)} to ${number}`);
+  }
+}
+
+// One send at a time: whatsapp-web.js drives a single browser tab.
+let queue = Promise.resolve();
+function enqueue(job) {
+  const run = queue.then(job, job);
+  queue = run.catch(() => {});
+  return run;
+}
+
+// ----- HTTP -------------------------------------------------------------------
+
+const app = express();
+
+app.use((req, res, next) => (isLocalHost(req.headers.host) ? next() : res.status(403).send('Error: forbidden')));
+app.use(express.json());
+
+app.get('/', (req, res) => {
+  const body =
+    state === 'ready'
+      ? '<h2>WhatsApp is linked. Tally can send invoices.</h2>'
+      : state === 'qr'
+        ? `<h2>Scan with your phone: WhatsApp &gt; Settings &gt; Linked devices &gt; Link a device</h2>${qrSvg(lastQr)}`
+        : '<h2>Starting WhatsApp, please wait...</h2>';
+  res.send(
+    `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Tally WhatsApp</title>` +
+      (state === 'ready' ? '' : '<meta http-equiv="refresh" content="5">') +
+      `</head><body style="font-family:sans-serif;text-align:center;padding:2em">${body}</body></html>`,
+  );
+});
+
+app.get('/health', (req, res) => res.json({ state }));
+
+app.post('/send', async (req, res) => {
+  let job;
+  try {
+    job = parseSendRequest(req.body);
+  } catch (err) {
+    return res.status(400).type('text').send(`Error: ${err.message}`);
+  }
+  log(`send ${job.pdf} to ${job.numbers.join(', ')}`);
+  try {
+    await enqueue(() => sendInvoice(job));
+    res.type('text').send(`Success: invoice sent on WhatsApp to ${job.numbers.join(', ')}`);
+  } catch (err) {
+    log(`send failed: ${err.message}`);
+    res.status(500).type('text').send(`Error: ${err.message}`);
+  }
+});
+
+if (require.main === module) {
+  // Exit on anything unexpected; the service manager restarts us clean.
+  process.on('uncaughtException', (err) => {
+    log(`crash: ${err.stack || err}`);
+    process.exit(1);
+  });
+  process.on('unhandledRejection', (err) => {
+    log(`crash: ${(err && err.stack) || err}`);
+    process.exit(1);
+  });
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  app.listen(PORT, '127.0.0.1', () => log(`listening on http://127.0.0.1:${PORT}/`));
+  client.initialize().catch((err) => {
+    log(`initialize failed: ${err.message}`);
+    process.exit(1);
+  });
+}
+
+module.exports = { parseSendRequest, isLocalHost, qrSvg };

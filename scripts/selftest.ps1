@@ -1,5 +1,5 @@
-# Exercises the COM add-on WITHOUT Tally, so the Chrome / WhatsApp Web part can
-# be tested on its own:
+# Exercises the COM add-on WITHOUT Tally, so the WhatsApp service part can be
+# tested on its own:
 #
 #   powershell -ExecutionPolicy Bypass -File .\scripts\selftest.ps1 -Number 9876543210
 #   powershell -ExecutionPolicy Bypass -File .\scripts\selftest.ps1 -Number 9876543210 -Pdf C:\path\invoice.pdf
@@ -16,7 +16,7 @@ param(
 
     [string]$Caption = "Test invoice sent from Tally",
 
-    [string]$Chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+    [string]$ServiceUrl = "http://127.0.0.1:9340"
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,7 +56,7 @@ if (-not (Test-Path $Pdf)) {
 Write-Host "Contact : $Number"
 Write-Host "PDF     : $Pdf"
 Write-Host "Caption : $Caption"
-Write-Host "Chrome  : $Chrome"
+Write-Host "Service : $ServiceUrl"
 Write-Host ""
 
 try {
@@ -66,10 +66,10 @@ try {
            "Original error: " + $_.Exception.Message)
 }
 
-Write-Host "Sending. Chrome will open; scan the QR code if this is the first run." -ForegroundColor Cyan
+Write-Host "Sending. If WhatsApp is not linked yet, open $ServiceUrl/ and scan the QR code first." -ForegroundColor Cyan
 
 try {
-    $result = $sender.SendSilent($Number, $Pdf, $Caption, $Chrome)
+    $result = $sender.SendSilent($Number, $Pdf, $Caption, $ServiceUrl)
 } catch {
     throw ("The send failed to start. If the message says the method does not exist, " +
            "the installed DLL is older than this script - run scripts\install.ps1. " +

@@ -1,0 +1,62 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Test the WhatsApp service
+        working-directory: service
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: '1'
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+
+      # net48 builds on Linux through the Microsoft.NETFramework.ReferenceAssemblies package.
+      - name: Build the COM DLL
+        run: dotnet build src/TallyWhatsappSender/TallyWhatsappSender.csproj -c Release
+
+      - name: Package
+        run: |
+          pkg=dist/TallyWhatsAppSender
+          mkdir -p "$pkg/service"
+          cp src/TallyWhatsappSender/bin/Release/TallyWhatsappSender.dll "$pkg/"
+          cp -r TDL scripts README.md "$pkg/"
+          cp service/package.json service/package-lock.json service/server.js "$pkg/service/"
+          (cd dist && zip -qr TallyWhatsAppSender.zip TallyWhatsAppSender)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TallyWhatsAppSender
+          path: dist/TallyWhatsAppSender.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: TallyWhatsAppSender
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" TallyWhatsAppSender.zip --repo "$GITHUB_REPOSITORY" --generate-notes

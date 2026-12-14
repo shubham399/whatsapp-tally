@@ -1,4 +1,5 @@
-# Unregisters the COM DLL and removes the files copied into the Tally folder.
+# Removes the TallyWhatsApp Windows service, unregisters the COM DLL and
+# removes the files copied into the Tally folder. The WhatsApp login is kept.
 # Run it from any PowerShell window; it self-elevates (UAC prompt):
 #   powershell -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1
 
@@ -31,6 +32,28 @@ $ErrorActionPreference = "Stop"
 
 $dll = Join-Path $TallyDir "TallyWhatsappSender.dll"
 
+# --- WhatsApp service ---------------------------------------------------------
+$dataDir = Join-Path $env:ProgramData "TallyWhatsAppSender"
+$appDir  = Join-Path $dataDir "app"
+$winsw   = Join-Path $appDir "TallyWhatsAppService.exe"
+
+if (Get-Service -Name "TallyWhatsApp" -ErrorAction SilentlyContinue) {
+    Write-Host "Removing the TallyWhatsApp service ..." -ForegroundColor Cyan
+    Stop-Service -Name "TallyWhatsApp" -Force -ErrorAction SilentlyContinue
+    if (Test-Path $winsw) {
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try { & $winsw uninstall 2>&1 | ForEach-Object { Write-Host "  $_" } }
+        finally { $ErrorActionPreference = $previous }
+    } else {
+        sc.exe delete TallyWhatsApp | Out-Null
+    }
+}
+if (Test-Path $appDir) {
+    Remove-Item $appDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "Removed $appDir" -ForegroundColor Cyan
+}
+
 # install.ps1 registers with both regasm flavours, so unregister with both.
 $regasms = @(
     (Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\RegAsm.exe"),
@@ -52,7 +75,7 @@ if (Test-Path $dll) {
 }
 
 # Remove the leftovers of the Selenium based versions (up to 1.0.13). They are
-# not used by 1.1.0 and only risk being picked up by Tally's own loader.
+# not used any more and only risk being picked up by Tally's own loader.
 $legacyFiles = @(
     "Selenium.WebDriver.dll",
     "WebDriver.dll",
@@ -92,14 +115,13 @@ if (Test-Path $tdl) {
     Write-Host "Removed $tdl" -ForegroundColor Cyan
 }
 
-# The Chrome profile is deliberately left alone: it holds the WhatsApp Web
-# login, which belongs to the user and is expensive to recreate (a new QR scan).
-$profileDir = Join-Path $env:LOCALAPPDATA "TallyWhatsAppSender\chrome-profile"
-if (Test-Path $profileDir) {
+# The WhatsApp login is deliberately left alone: re-linking needs a new QR
+# scan. Delete the folder to remove it completely.
+if (Test-Path $dataDir) {
     Write-Host ""
-    Write-Host "The WhatsApp login was kept in:" -ForegroundColor Yellow
-    Write-Host "  $profileDir"
-    Write-Host "Delete that folder (and %LOCALAPPDATA%\TallyWhatsAppSender\log.txt) to remove it completely."
+    Write-Host "The WhatsApp login, Chrome copy and logs were kept in:" -ForegroundColor Yellow
+    Write-Host "  $dataDir"
+    Write-Host "Delete that folder (and %LOCALAPPDATA%\TallyWhatsAppSender) to remove everything."
 }
 
 Write-Host "Done." -ForegroundColor Green
