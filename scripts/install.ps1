@@ -14,12 +14,16 @@
 #   powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 #
 # Add -SkipLogin to leave the QR scan for later (open http://127.0.0.1:9340/).
+#
+# Steps that are already done are skipped, so running it again is quick. Add
+# -Force to redo every step (reinstall packages, re-register the DLL).
 
 param(
     [string]$TallyDir  = "C:\Program Files\TallyPrime",
     [string]$TdlDir    = "C:\Users\Admin\OneDrive\TDL",
     [string]$OutputDir = "C:\Users\Admin\OneDrive\Export",
-    [switch]$SkipLogin
+    [switch]$SkipLogin,
+    [switch]$Force
 )
 
 # --- self-elevate -----------------------------------------------------------
@@ -66,11 +70,6 @@ $dll = Join-Path $build "TallyWhatsappSender.dll"
 
 if (-not (Test-Path $TallyDir)) { throw "Tally folder not found: '$TallyDir'. Pass the correct -TallyDir." }
 
-# Copying over a running Tally fails (loaded DLLs are locked) and can leave a
-# half-updated installation. Ask for a restart instead.
-if (Get-Process -Name "Tally" -ErrorAction SilentlyContinue) {
-    throw "TallyPrime is running. Close it, then run the installer again so the DLLs next to Tally.exe can be replaced."
-}
 
 function Invoke-Native {
     param([string]$Exe, [string[]]$Arguments, [switch]$Echo)
@@ -126,47 +125,37 @@ if ($nodeVersion -match '^v(\d+)\.' -and [int]$Matches[1] -lt 18) {
 }
 $npm = Join-Path (Split-Path $node) "npm.cmd"
 
-# === WhatsApp service =======================================================
-# Stop the running service first: node.exe holds the files it loaded.
-$existing = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
-if ($existing -and $existing.Status -ne 'Stopped') {
-    Write-Host "Stopping the $serviceName service ..." -ForegroundColor Cyan
-    Stop-Service -Name $serviceName -Force
-}
-
-New-Item -ItemType Directory -Force -Path $appDir | Out-Null
-foreach ($name in @("server.js", "package.json", "package-lock.json")) {
-    Copy-Item (Join-Path $root "service\$name") $appDir -Force
-}
-
-# puppeteer downloads its own Chrome during npm ci. Point it at a machine-wide
-# folder so the service (LocalSystem) finds the same copy.
-$env:PUPPETEER_CACHE_DIR = Join-Path $dataDir "puppeteer"
-Write-Host "Installing the WhatsApp service packages (downloads Chrome, takes a minute) ..." -ForegroundColor Cyan
-Push-Location $appDir
-try {
-    $run = Invoke-Native $npm @("ci", "--omit=dev", "--no-audit", "--no-fund") -Echo
-} finally {
-    Pop-Location
-}
-if ($run.ExitCode -ne 0) { throw "npm ci failed with exit code $($run.ExitCode)." }
-
-# WinSW turns node.exe into a real Windows service: start at boot, restart on
-# crash, rolling logs. The exact release file is pinned by its SHA-256.
-$winswUrl  = "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW.NET4.exe"
-$winswHash = "923111C7142B3DC783A3C722B19B8A21BCB78222D7A136AC33F0CA8A29F4CB66"
-$winsw     = Join-Path $appDir "TallyWhatsAppService.exe"
-
-if (-not (Test-Path $winsw) -or (Get-FileHash $winsw -Algorithm SHA256).Hash -ne $winswHash) {
-    Write-Host "Downloading WinSW ..." -ForegroundColor Cyan
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri $winswUrl -OutFile $winsw -UseBasicParsing
-    if ((Get-FileHash $winsw -Algorithm SHA256).Hash -ne $winswHash) {
-        Remove-Item $winsw -Force
-        throw "The downloaded WinSW does not match the expected SHA-256. Not installing it."
+# === Google Chrome ==========================================================
+# whatsapp-web.js runs on the installed Chrome; npm never downloads its own.
+function Find-Chrome {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $registered = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe' `
+                  -ErrorAction SilentlyContinue
+    if ($registered) { $candidates.Add($registered.'(default)') }
+    foreach ($variable in @("ProgramFiles", "ProgramFiles(x86)", "LocalAppData")) {
+        $base = [Environment]::GetEnvironmentVariable($variable)
+        if ($base) { $candidates.Add((Join-Path $base "Google\Chrome\Application\chrome.exe")) }
     }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path $candidate)) { return (Resolve-Path $candidate).Path }
+    }
+    return $null
 }
 
+$chrome = Find-Chrome
+if (-not $chrome) {
+    Write-Host "Google Chrome not found - installing it with winget ..." -ForegroundColor Cyan
+    if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+        throw "winget is not available. Install Google Chrome and run the installer again."
+    }
+    $run = Invoke-Native "winget.exe" @("install", "-e", "--id", "Google.Chrome", "--scope", "machine",
+                                        "--silent", "--accept-source-agreements", "--accept-package-agreements") -Echo
+    $chrome = Find-Chrome
+    if (-not $chrome) { throw "Google Chrome installation failed (winget exit $($run.ExitCode))." }
+}
+Write-Host "  Google Chrome     : $chrome" -ForegroundColor Cyan
+
+# === WhatsApp service =======================================================
 $esc = { param($v) [Security.SecurityElement]::Escape($v) }
 $xml = @"
 <service>
@@ -178,7 +167,7 @@ $xml = @"
   <workingdirectory>$(& $esc $appDir)</workingdirectory>
   <startmode>Automatic</startmode>
   <env name="WA_DATA_DIR" value="$(& $esc $dataDir)"/>
-  <env name="PUPPETEER_CACHE_DIR" value="$(& $esc $env:PUPPETEER_CACHE_DIR)"/>
+  <env name="WA_CHROME_PATH" value="$(& $esc $chrome)"/>
   <onfailure action="restart" delay="10 sec"/>
   <resetfailure>1 hour</resetfailure>
   <logpath>$(& $esc (Join-Path $dataDir "logs"))</logpath>
@@ -188,15 +177,88 @@ $xml = @"
   </log>
 </service>
 "@
-Set-Content -Path (Join-Path $appDir "TallyWhatsAppService.xml") -Value $xml -Encoding UTF8
 
-if (-not $existing) {
-    Write-Host "Registering the $serviceName Windows service ..." -ForegroundColor Cyan
-    $run = Invoke-Native $winsw @("install") -Echo
-    if ($run.ExitCode -ne 0) { throw "WinSW install failed with exit code $($run.ExitCode)." }
+function Get-TextHash([string]$text) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) }
+    finally { $sha.Dispose() }
 }
-Start-Service -Name $serviceName
-Write-Host "  Service           : $serviceName (automatic start, restarts on crash)" -ForegroundColor Cyan
+
+function Get-FileHashOrNull([string]$path) {
+    if (Test-Path $path) { return (Get-FileHash $path -Algorithm SHA256).Hash }
+    return $null
+}
+
+# What this release wants installed. When the service already runs exactly
+# this, the whole section is skipped.
+$sourceDir = Join-Path $root "service"
+$depsStamp = Get-TextHash ((Get-Content (Join-Path $sourceDir "package.json") -Raw) + $nodeVersion)
+$xmlPath   = Join-Path $appDir "TallyWhatsAppService.xml"
+$stampPath = Join-Path $appDir ".deps-installed"
+$winsw     = Join-Path $appDir "TallyWhatsAppService.exe"
+$winswUrl  = "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW.NET4.exe"
+$winswHash = "923111C7142B3DC783A3C722B19B8A21BCB78222D7A136AC33F0CA8A29F4CB66"
+
+$serverCurrent = (Get-FileHashOrNull (Join-Path $sourceDir "server.js")) -eq (Get-FileHashOrNull (Join-Path $appDir "server.js"))
+$depsCurrent   = (Test-Path (Join-Path $appDir "node_modules")) -and
+                 (Test-Path $stampPath) -and ((Get-Content $stampPath -Raw).Trim() -eq $depsStamp)
+$xmlCurrent    = (Test-Path $xmlPath) -and ((Get-Content $xmlPath -Raw).Trim() -eq $xml.Trim())
+$winswCurrent  = (Get-FileHashOrNull $winsw) -eq $winswHash
+$existing      = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+
+if (-not $Force -and $existing -and $serverCurrent -and $depsCurrent -and $xmlCurrent -and $winswCurrent) {
+    Write-Host "  Service           : $serviceName already up to date" -ForegroundColor Cyan
+} else {
+    # Stop the running service first: node.exe holds the files it loaded.
+    if ($existing -and $existing.Status -ne 'Stopped') {
+        Write-Host "Stopping the $serviceName service ..." -ForegroundColor Cyan
+        Stop-Service -Name $serviceName -Force
+    }
+
+    New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+    Copy-Item (Join-Path $sourceDir "server.js") $appDir -Force
+
+    if ($depsCurrent -and -not $Force) {
+        Write-Host "  npm packages      : already installed" -ForegroundColor Cyan
+    } else {
+        Copy-Item (Join-Path $sourceDir "package.json") $appDir -Force
+        # package.json points fluent-ffmpeg at this local stand-in.
+        Copy-Item (Join-Path $sourceDir "stubs") $appDir -Recurse -Force
+        Write-Host "Installing the WhatsApp service packages ..." -ForegroundColor Cyan
+        $env:PUPPETEER_SKIP_DOWNLOAD = "1"
+        Push-Location $appDir
+        try {
+            $run = Invoke-Native $npm @("install", "--omit=dev", "--no-audit", "--no-fund") -Echo
+        } finally {
+            Pop-Location
+        }
+        if ($run.ExitCode -ne 0) { throw "npm install failed with exit code $($run.ExitCode)." }
+        Set-Content -Path $stampPath -Value $depsStamp -Encoding ASCII
+    }
+
+    # WinSW turns node.exe into a real Windows service: start at boot, restart
+    # on crash, rolling logs. The exact release file is pinned by its SHA-256.
+    if (-not $winswCurrent) {
+        Write-Host "Downloading WinSW ..." -ForegroundColor Cyan
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $winswUrl -OutFile $winsw -UseBasicParsing
+        if ((Get-FileHashOrNull $winsw) -ne $winswHash) {
+            Remove-Item $winsw -Force
+            throw "The downloaded WinSW does not match the expected SHA-256. Not installing it."
+        }
+    }
+
+    Set-Content -Path $xmlPath -Value $xml -Encoding UTF8
+
+    if (-not $existing) {
+        Write-Host "Registering the $serviceName Windows service ..." -ForegroundColor Cyan
+        $run = Invoke-Native $winsw @("install") -Echo
+        if ($run.ExitCode -ne 0) { throw "WinSW install failed with exit code $($run.ExitCode)." }
+    }
+}
+
+if ((Get-Service -Name $serviceName).Status -ne 'Running') { Start-Service -Name $serviceName }
+Write-Host "  Service           : $serviceName running (automatic start, restarts on crash)" -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 New-Item -ItemType Directory -Force -Path $TdlDir    | Out-Null
@@ -239,12 +301,24 @@ if ($removed.Count -gt 0) {
 }
 
 # === copy the add-on ========================================================
-Write-Host "Copying the add-on to $TallyDir ..." -ForegroundColor Cyan
-Copy-Item $dll $TallyDir -Force
+$installedDll = Join-Path $TallyDir "TallyWhatsappSender.dll"
+$dllCurrent   = -not $Force -and ((Get-FileHashOrNull $dll) -eq (Get-FileHashOrNull $installedDll))
 
-# The .pdb is optional; it only makes an exception's line numbers readable.
-$pdb = Join-Path $build "TallyWhatsappSender.pdb"
-if (Test-Path $pdb) { Copy-Item $pdb $TallyDir -Force }
+if ($dllCurrent) {
+    Write-Host "  COM DLL           : already installed and registered (use -Force to redo)" -ForegroundColor Cyan
+} else {
+    # Copying over a running Tally fails (loaded DLLs are locked) and can leave
+    # a half-updated installation. Ask for a restart instead.
+    if (Get-Process -Name "Tally" -ErrorAction SilentlyContinue) {
+        throw "TallyPrime is running. Close it, then run the installer again so the DLL next to Tally.exe can be replaced."
+    }
+    Write-Host "Copying the add-on to $TallyDir ..." -ForegroundColor Cyan
+    Copy-Item $dll $TallyDir -Force
+
+    # The .pdb is optional; it only makes an exception's line numbers readable.
+    $pdb = Join-Path $build "TallyWhatsappSender.pdb"
+    if (Test-Path $pdb) { Copy-Item $pdb $TallyDir -Force }
+}
 
 # Copy the TDL into the TDL folder; this is the file you load in Tally.
 Write-Host "Copying TDL to $TdlDir ..." -ForegroundColor Cyan
@@ -253,8 +327,7 @@ Copy-Item (Join-Path $root "TDL\WhatsAppSender.tdl") $TdlDir -Force
 # === register COM ===========================================================
 # Register the copy that now lives in the Tally folder (NOT the build output),
 # so the /codebase path points next to TallyPrime.exe and survives the build
-# folder being moved or deleted.
-$installedDll = Join-Path $TallyDir "TallyWhatsappSender.dll"
+# folder being moved or deleted. Skipped when the same DLL is already there.
 
 # Register with BOTH regasm flavours. The DLL is built as AnyCPU, so it works
 # from either process type: the 32-bit regasm (Framework) writes the 32-bit
@@ -265,7 +338,7 @@ $regasms = @(
     (Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe")
 )
 
-foreach ($regasm in $regasms) {
+foreach ($regasm in $(if ($dllCurrent) { @() } else { $regasms })) {
     if (-not (Test-Path $regasm)) {
         Write-Warning "regasm not found, skipping: $regasm"
         continue

@@ -37,7 +37,7 @@ jobs:
           mkdir -p "$pkg/service"
           cp src/TallyWhatsappSender/bin/Release/TallyWhatsappSender.dll "$pkg/"
           cp -r TDL scripts README.md "$pkg/"
-          cp service/package.json service/package-lock.json service/server.js "$pkg/service/"
+          cp -r service/package.json service/server.js service/stubs "$pkg/service/"
           (cd dist && zip -qr TallyWhatsAppSender.zip TallyWhatsAppSender)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

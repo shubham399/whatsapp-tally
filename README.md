@@ -77,8 +77,9 @@ Originally based on
 * **Windows 11**
 * **TallyPrime 2.1** or later (32-bit or 64-bit; the add-on handles both)
 * **.NET Framework 4.8** (already present on Windows 11)
-* Internet access. The installer gets **Node.js LTS** with `winget` if it is
-  missing, and `npm` downloads the service's packages and its own copy of Chrome.
+* Internet access. The installer gets **Node.js LTS** and **Google Chrome** with
+  `winget` if they are missing (works with Node.js 18 up to 26). The service
+  uses the installed Chrome; npm does not download another copy.
 
 ---
 
@@ -114,22 +115,25 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 The script asks for Administrator rights (UAC) by itself. It will:
 
 1. install **Node.js LTS** with `winget` if `node.exe` is not found,
-2. copy the service to `C:\ProgramData\TallyWhatsAppSender\app`, run `npm ci`
-   there, and register the **`TallyWhatsApp`** Windows service (WinSW, pinned
+2. install **Google Chrome** with `winget` if it is not found,
+3. copy the service to `C:\ProgramData\TallyWhatsAppSender\app`, run
+   `npm install` there, and register the **`TallyWhatsApp`** Windows service (WinSW, pinned
    by SHA-256). The service starts at boot and restarts 10 seconds after a crash,
-3. remove files left by the old Selenium versions from the Tally folder,
-4. copy `TallyWhatsappSender.dll` next to `Tally.exe` (`-TallyDir`), register
+4. remove files left by the old Selenium versions from the Tally folder,
+5. copy `TallyWhatsappSender.dll` next to `Tally.exe` (`-TallyDir`), register
    it with **both** the 32-bit and 64-bit `regasm /codebase`, and check that the
    COM object can be created,
-5. copy the TDL (`-TdlDir`) and create the PDF folder (`-OutputDir`),
-6. open **http://127.0.0.1:9340/** in your browser and wait up to 5 minutes for
+6. copy the TDL (`-TdlDir`) and create the PDF folder (`-OutputDir`),
+7. open **http://127.0.0.1:9340/** in your browser and wait up to 5 minutes for
    you to scan the QR code: **WhatsApp → Settings → Linked devices → Link a
    device**. Add `-SkipLogin` to do this later.
 
 > `regasm` prints the warning `RA0000` because the assembly is unsigned. That is
 > expected.
 
-Running the installer again updates everything and keeps the WhatsApp link.
+Running the installer again is quick: steps that are already done (Node.js,
+Chrome, npm packages, the service, the DLL registration) are skipped, and the
+WhatsApp link is kept. Add `-Force` to redo every step.
 
 ### Link WhatsApp later, or again
 
@@ -191,7 +195,7 @@ picks the newest PDF in `OneDrive\Export`, the Desktop, Downloads or Documents.
 The service has its own tests:
 
 ```bash
-cd service && npm ci && npm test
+cd service && npm install && npm test
 ```
 
 ---
@@ -213,7 +217,7 @@ Files on the PC:
 | --- | --- |
 | `%LOCALAPPDATA%\TallyWhatsAppSender\log.txt` | DLL log, one line per step. |
 | `C:\ProgramData\TallyWhatsAppSender\logs\` | Service logs (rolled at 10 MB, 5 kept). |
-| `C:\ProgramData\TallyWhatsAppSender\app\` | Service code, `node_modules`, WinSW and its XML. |
+| `C:\ProgramData\TallyWhatsAppSender\app\` | Service code, `node_modules`, WinSW and its XML (`WA_CHROME_PATH` is set there). |
 | `C:\ProgramData\TallyWhatsAppSender\wwebjs-auth\` | The WhatsApp link. Delete it to unlink. |
 
 Service commands (Administrator PowerShell):
@@ -236,7 +240,8 @@ Restart-Service TallyWhatsApp
 | *"WhatsApp did not confirm the message within 60 seconds"* | The PC lost its internet connection or WhatsApp is slow. Check the chat on your phone before sending again. |
 | *"no valid 10-digit mobile number"* | The ledger's **Mobile No.** is filled but is not a usable number. Correct it. |
 | *"invoice PDF not found"* | The export failed. Check that `WAFolder` is writable and the voucher print format is valid. |
-| `npm ci failed` during install | Check the internet connection (npm downloads packages and Chrome), then run the installer again. |
+| `npm install failed` during install | Check the internet connection, then run the installer again. |
+| *"Google Chrome not found"* in the service log | Run `scripts/install.ps1` again. It finds Chrome (normally `C:\Program Files\Google\Chrome\Application\chrome.exe`, installing it if missing) and sets `WA_CHROME_PATH` for the service. |
 | Upgrading from 1.1.0 or older | Run the new `scripts/install.ps1`. It removes the old Selenium files; the old Chrome profile in `%LOCALAPPDATA%\TallyWhatsAppSender\chrome-profile` is no longer used and can be deleted. WhatsApp must be linked once more through the QR page. |
 | The voucher is **not saved** after the prompt | See the note below. |
 | TDL fails to load | Remove the line(s) the compiler complains about. The `EXPORT REPORT`/`SV*` variables are the most version-sensitive. |

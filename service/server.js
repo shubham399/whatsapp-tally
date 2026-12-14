@@ -60,6 +60,25 @@ function qrSvg(text) {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${box} ${box}" width="320" height="320" shape-rendering="crispEdges"><rect width="${box}" height="${box}" fill="#fff"/><path d="${d}"/></svg>`;
 }
 
+// The installed Google Chrome: WA_CHROME_PATH (set by install.ps1), then PATH,
+// then the usual install folders (Windows and macOS do not put Chrome on PATH).
+// puppeteer's own download is never used: npm 11 blocks the script that fetches it.
+function findChrome() {
+  if (process.env.WA_CHROME_PATH) return process.env.WA_CHROME_PATH;
+  const names = ['chrome.exe', 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'];
+  const candidates = (process.env.PATH || '')
+    .split(path.delimiter)
+    .filter(Boolean)
+    .flatMap((dir) => names.map((name) => path.join(dir, name)));
+  candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+  for (const base of [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]) {
+    if (base) candidates.push(path.join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+  }
+  return candidates.find((candidate) => fs.existsSync(candidate)) || null;
+}
+
+const chromePath = findChrome();
+
 // ----- WhatsApp ---------------------------------------------------------------
 
 let state = 'starting'; // starting | qr | ready
@@ -68,8 +87,12 @@ let lastQr = null;
 const client = new Client({
   authStrategy: new LocalAuth({ dataPath: path.join(DATA_DIR, 'wwebjs-auth') }),
   webVersionCache: { type: 'local', path: path.join(DATA_DIR, 'wwebjs-cache') },
-  // The service runs as LocalSystem, where Chrome's sandbox cannot start.
-  puppeteer: { headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] },
+  puppeteer: {
+    headless: true,
+    executablePath: chromePath || undefined,
+    // The service runs as LocalSystem, where Chrome's sandbox cannot start.
+    args: ['--no-sandbox', '--disable-setuid-sandbox'],
+  },
 });
 
 client.on('qr', (qr) => {
@@ -181,6 +204,11 @@ if (require.main === module) {
     log(`crash: ${(err && err.stack) || err}`);
     process.exit(1);
   });
+  if (!chromePath) {
+    log('Google Chrome not found. Install it, or set WA_CHROME_PATH to chrome.exe.');
+    process.exit(1);
+  }
+  log(`using Chrome at ${chromePath}`);
   fs.mkdirSync(DATA_DIR, { recursive: true });
   app.listen(PORT, '127.0.0.1', () => log(`listening on http://127.0.0.1:${PORT}/`));
   client.initialize().catch((err) => {

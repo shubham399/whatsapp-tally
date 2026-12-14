@@ -1,0 +1,7 @@
+{
+  "name": "fluent-ffmpeg",
+  "version": "0.0.0-stub",
+  "private": true,
+  "description": "Stand-in for the deprecated fluent-ffmpeg. whatsapp-web.js loads it only for video stickers, which this service never sends.",
+  "main": "index.js"
+}
