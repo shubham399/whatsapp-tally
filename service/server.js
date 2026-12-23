@@ -4,7 +4,7 @@
 // which starts it at boot and restarts it when it crashes). It keeps one
 // whatsapp-web.js session open and listens on 127.0.0.1 only. The COM DLL
 // inside Tally posts { numbers, pdf, caption } to /send; the reply body is a
-// single "Success: ..." or "Error: ..." line that Tally shows as-is.
+// single "Success: ..." or "Error: ..." line; the DLL logs it and shows errors.
 //
 // Open http://127.0.0.1:9340/ in a browser to scan the WhatsApp QR code.
 

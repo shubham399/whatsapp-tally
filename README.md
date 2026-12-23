@@ -42,9 +42,9 @@ Originally based on
 
 * Tally's TDL cannot start programs or attach files, so it calls a **COM DLL**
   (`[COM Interface: ...]` + `EXEC COM INTERFACE`).
-* The DLL posts the job to the **WhatsApp service** and shows its one-line
-  answer (`Success: ...` or `Error: ...`). It never retries: a failed send is
-  reported as failed.
+* The DLL copies the PDF, returns to Tally, and posts the job to the **WhatsApp
+  service** in the background. It shows a message box only when a send fails.
+  It never retries.
 * The service is a Node.js app built on
   [`whatsapp-web.js`](https://github.com/pedroslopez/whatsapp-web.js). It keeps
   WhatsApp linked all the time, so a send takes a few seconds and no browser
@@ -160,17 +160,21 @@ in `C:\ProgramData\TallyWhatsAppSender\wwebjs-auth` and survives restarts.
 3. Save the voucher (**Ctrl+A**). If the party has a mobile number, Tally asks
    *"Send this invoice on WhatsApp?"*. Parties without one, like Cash or
    "Not Applicable" on a POS sale, are skipped silently.
-4. The invoice is exported and sent. Tally waits until the service answers, then
-   shows the result in a message box:
-   * `Success: invoice sent on WhatsApp to 919876543210`
-   * `Error: ...`, for example `WhatsApp is not logged in on this PC`,
-     `919876543210 is not on WhatsApp`, or
-     `the WhatsApp service on this PC is not answering`.
+4. Tally exports the PDF, then you can carry on working while it is sent.
+   Nothing pops up when it succeeds. If it fails, a message box shows the
+   mobile number and the error, for example `WhatsApp is not logged in on this PC`,
+   `919876543210 is not on WhatsApp`, or
+   `the WhatsApp service on this PC is not answering`.
+
+Every result, including `Success: ...`, is written to
+`%LOCALAPPDATA%\TallyWhatsAppSender\log.txt`. If you close Tally during a send,
+the service still finishes it, but the result is only in the service log.
 
 A send counts as done only when WhatsApp's server confirms it got the message.
 
-The PDF is written to `WAFolder\WhatsApp_Invoice.pdf`, and the DLL keeps a dated
-copy in `WAFolder\sent\`.
+The PDF is written to `WAFolder\WhatsApp_Invoice.pdf`. The DLL copies it to a
+dated folder in `WAFolder\sent\` and sends that copy, so saving the next invoice
+cannot change a send in progress.
 
 > **POS invoices:** the hook is on the `Sales Color` form, which POS vouchers
 > (Sales class, "Use for POS invoicing" = Yes) are expected to use as well. This

@@ -6,6 +6,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace TallyWhatsappSender
@@ -28,117 +29,141 @@ namespace TallyWhatsappSender
     {
         private const string DefaultServiceUrl = "http://127.0.0.1:9340";
 
-        // The service waits up to 60 s for WhatsApp to confirm each message, so
-        // allow for a few numbers plus the PDF upload.
-        private const int SendTimeoutMs = 180000;
+        // The service sends one job at a time and waits up to 60 s per message,
+        // so a job may sit behind several others. A short limit would report a
+        // failure for an invoice that still goes out later.
+        private const int SendTimeoutMs = 30 * 60 * 1000;
 
         /// <summary>
         /// Called from TDL:
         ///   EXEC COM INTERFACE : WhatsAppEngine : contacts : pdfPath : caption : serviceUrl
         ///
-        /// The outcome is displayed from here as well as returned. Not every
-        /// TallyPrime build puts the COM return value into $$LastResult, and a
-        /// missing dialog makes a failed send look like nothing happened at all.
+        /// Returns once the PDF is copied, so Tally is free while WhatsApp sends.
+        /// Only a failure opens a dialog: a success box would take the keyboard
+        /// from whoever is typing the next voucher. Successes are in log.txt.
         /// </summary>
         public string Send(string contacts, string pdfPath, string caption, string serviceUrl)
         {
-            string result = Run(contacts, pdfPath, caption, serviceUrl);
+            // Must finish before returning: the next export overwrites this PDF.
+            List<string> numbers;
+            string pdfCopy;
+            string error = Prepare(contacts, pdfPath, caption, serviceUrl, out numbers, out pdfCopy);
 
-            try
+            var worker = new Thread(() =>
             {
-                MessageBox.Show(
-                    result,
-                    "WhatsApp",
-                    MessageBoxButtons.OK,
-                    result.StartsWith("Error", StringComparison.OrdinalIgnoreCase)
-                        ? MessageBoxIcon.Warning
-                        : MessageBoxIcon.Information);
-            }
-            catch
-            {
-                // No interactive desktop: the log and the return value still
-                // carry the result.
-            }
+                string result = error ?? Post(serviceUrl, numbers, pdfCopy, caption);
+                if (result.StartsWith("Error", StringComparison.OrdinalIgnoreCase))
+                    ShowError(result, contacts, caption);
+            });
+            worker.IsBackground = true;
+            worker.Start();
 
-            return result;
+            return error ?? "Queued: sending on WhatsApp in the background";
         }
 
         /// <summary>
-        /// Same as Send, but without the dialog. Used by scripts\selftest.ps1 so
+        /// Same as Send, but waits for the result and shows no dialog. Used by scripts\selftest.ps1 so
         /// the flow can be exercised outside Tally without a box to click.
         /// </summary>
         public string SendSilent(string contacts, string pdfPath, string caption, string serviceUrl)
         {
-            return Run(contacts, pdfPath, caption, serviceUrl);
+            List<string> numbers;
+            string pdfCopy;
+            return Prepare(contacts, pdfPath, caption, serviceUrl, out numbers, out pdfCopy)
+                   ?? Post(serviceUrl, numbers, pdfCopy, caption);
         }
 
-        private string Run(string contacts, string pdfPath, string caption, string serviceUrl)
+        private static void ShowError(string error, string contacts, string caption)
         {
             try
             {
-                return SendCore(contacts, pdfPath, caption, serviceUrl);
+                // Tally may have moved on to another voucher, so say which send
+                // failed and keep the box above Tally's window.
+                MessageBox.Show(
+                    error + "\n\nMobile: " + contacts +
+                        (string.IsNullOrWhiteSpace(caption) ? "" : "\nMessage: " + caption),
+                    "WhatsApp",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button1,
+                    MessageBoxOptions.DefaultDesktopOnly);
             }
-            catch (Exception ex)
+            catch
             {
-                return "Error: " + ex.GetType().Name + ": " + ex.Message;
+                // No interactive desktop: the log still carries the result.
             }
         }
 
-        private string SendCore(string contacts, string pdfPath, string caption, string serviceUrl)
+        /// <summary>
+        /// Checks the inputs and copies the PDF. Returns null when the job is
+        /// ready to post, otherwise an "Error: ..." line.
+        /// </summary>
+        private static string Prepare(string contacts, string pdfPath, string caption, string serviceUrl,
+                                      out List<string> numbers, out string pdfCopy)
         {
-            var log = new StringBuilder();
+            numbers = null;
+            pdfCopy = null;
 
             try
             {
-                LogFile.Line(log, "Send() called");
-                LogFile.Line(log, "contacts = " + contacts);
-                LogFile.Line(log, "pdf      = " + pdfPath);
-                LogFile.Line(log, "caption  = " + caption);
-                LogFile.Line(log, "service  = " + serviceUrl);
+                LogFile.Separator();
+                LogFile.Line("Send() called");
+                LogFile.Line("contacts = " + contacts);
+                LogFile.Line("pdf      = " + pdfPath);
+                LogFile.Line("caption  = " + caption);
+                LogFile.Line("service  = " + serviceUrl);
 
                 if (string.IsNullOrWhiteSpace(pdfPath))
                 {
-                    LogFile.Line(log, "no PDF path was supplied - aborting");
+                    LogFile.Line("no PDF path was supplied - aborting");
                     return "Error: no invoice PDF path was supplied.";
                 }
 
                 pdfPath = ResolvePdfPath(pdfPath);
-                LogFile.Line(log, "resolved pdf = " + pdfPath + " (exists = " + File.Exists(pdfPath) + ")");
+                LogFile.Line("resolved pdf = " + pdfPath + " (exists = " + File.Exists(pdfPath) + ")");
 
                 if (!File.Exists(pdfPath))
                 {
-                    LogFile.Line(log, "PDF not found - aborting");
+                    LogFile.Line("PDF not found - aborting");
                     return "Error: the invoice PDF was not found at " + pdfPath +
                            ". The export may have failed.";
                 }
 
-                List<string> numbers = NormalizeNumbers(contacts);
-                LogFile.Line(log, "numbers  = " + string.Join(", ", numbers.ToArray()));
+                numbers = NormalizeNumbers(contacts);
+                LogFile.Line("numbers  = " + string.Join(", ", numbers.ToArray()));
 
                 if (numbers.Count == 0)
                 {
-                    LogFile.Line(log, "no usable number - aborting");
+                    LogFile.Line("no usable number - aborting");
                     return "Error: no valid 10-digit mobile number was found for this party. " +
                            "Please enter a 10-digit mobile number in the party ledger.";
                 }
 
-                string archivePath = ArchiveCopy(pdfPath);
-                LogFile.Line(log, "archived = " + archivePath);
-
-                string result = PostToService(serviceUrl, numbers, Path.GetFullPath(pdfPath), caption);
-                LogFile.Line(log, "service said: " + result);
-                return result;
+                pdfCopy = ArchiveCopy(Path.GetFullPath(pdfPath));
+                LogFile.Line("archived = " + pdfCopy);
+                return null;
             }
             catch (Exception ex)
             {
-                LogFile.Line(log, "ERROR " + ex.GetType().Name + ": " + ex.Message);
+                LogFile.Line("ERROR " + ex.GetType().Name + ": " + ex.Message);
                 return "Error: " + ex.Message;
             }
-            finally
+        }
+
+        private static string Post(string serviceUrl, List<string> numbers, string pdfCopy, string caption)
+        {
+            string result;
+            try
             {
-                LogFile.Line(log, "done");
-                LogFile.Separator();
+                result = PostToService(serviceUrl, numbers, pdfCopy, caption);
             }
+            catch (Exception ex)
+            {
+                result = "Error: " + ex.GetType().Name + ": " + ex.Message;
+            }
+            // Sends can overlap in the log, so name the job this result is for.
+            LogFile.Line("result for " + pdfCopy + ": " + result);
+            return result;
         }
 
         // ----- local WhatsApp service ------------------------------------------
@@ -302,21 +327,21 @@ namespace TallyWhatsappSender
             try { return factory(); } catch { return null; }
         }
 
+        /// <summary>
+        /// Copies the PDF to its own folder. The file name stays the same
+        /// because the customer sees it in WhatsApp. A failed copy stops the
+        /// send: the original may hold another party's invoice by then.
+        /// </summary>
         private static string ArchiveCopy(string pdfPath)
         {
-            try
-            {
-                string dir = Path.GetDirectoryName(pdfPath);
-                string archiveDir = Path.Combine(dir, "sent");
-                Directory.CreateDirectory(archiveDir);
-                string name = "Invoice_" +
-                              DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) +
-                              ".pdf";
-                string target = Path.Combine(archiveDir, name);
-                File.Copy(pdfPath, target, true);
-                return target;
-            }
-            catch { return ""; }
+            string dir = Path.Combine(
+                Path.GetDirectoryName(pdfPath),
+                "sent",
+                DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture));
+            Directory.CreateDirectory(dir);
+            string target = Path.Combine(dir, Path.GetFileName(pdfPath));
+            File.Copy(pdfPath, target, false);
+            return target;
         }
     }
 
@@ -326,23 +351,26 @@ namespace TallyWhatsappSender
     /// </summary>
     internal static class LogFile
     {
-        public static void Line(StringBuilder log, string message)
-        {
-            string line = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "  " + message;
-            if (log != null) log.AppendLine(line);
+        private static readonly object Gate = new object();
 
-            try
-            {
-                File.AppendAllText(Path.Combine(Location(), "log.txt"), line + Environment.NewLine);
-            }
-            catch { }
+        public static void Line(string message)
+        {
+            Append(DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "  " + message);
         }
 
         public static void Separator()
         {
+            Append(new string('-', 40));
+        }
+
+        private static void Append(string line)
+        {
             try
             {
-                File.AppendAllText(Path.Combine(Location(), "log.txt"), new string('-', 40) + Environment.NewLine);
+                lock (Gate)
+                {
+                    File.AppendAllText(Path.Combine(Location(), "log.txt"), line + Environment.NewLine);
+                }
             }
             catch { }
         }
